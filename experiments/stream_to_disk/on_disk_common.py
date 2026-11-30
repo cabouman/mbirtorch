@@ -1,11 +1,13 @@
 """Code that the reconstruction scripts of this folder share.
 
-Each reconstruction script of this folder reconstructs a scan in parts, and it writes each part
-to the output file before it continues.  A part is a range of slices.  The parallel-beam scripts
-call a part a band, and the cone-beam script calls it a slab.  This module holds what does not
-depend on the geometry or on the reconstruction method: the options that the scripts share, the
-reader of the sinogram file, the writer of the output file, the progress file, the choice of the
-number of parts, the loop over the parts, and the direct reconstruction by parts.
+Each reconstruction script of this folder reconstructs a scan in parts.  A part is a range of
+slices.  The two one-pass parallel-beam scripts call a part a band, and the other scripts call it
+a slab.  A one-pass script writes each part to the output file before it continues.  This module
+holds what does not depend on the geometry or on the reconstruction method: the options that the
+scripts share, the reader of the sinogram file, the weights and the regularization of the MBIR
+scripts, the writer of the output file, the progress file, the choice of the number of parts, the
+loop over the parts, and the direct reconstruction by parts.  The sweep scripts use only some of
+this code, and on_disk_sweep.py holds the rest of their code.
 """
 
 import hashlib
@@ -25,6 +27,7 @@ os.environ.setdefault('PYTORCH_CUDA_ALLOC_CONF', 'expandable_segments:True')
 import numpy as np  # noqa: E402
 import torch  # noqa: E402
 
+import mbirtorch  # noqa: E402
 from mbirtorch.utilities import _recon_attributes  # noqa: E402
 
 GB = 1e9
@@ -40,6 +43,8 @@ WRITE_SLAB = 64
 DEFAULT_MARGIN = 0.3
 # These model parameters do not change the result, so the progress file does not record them.
 UNRECORDED_PARAMS = ('verbose',)
+# These file types hold weights.  Any other value of the weights is a weight type of gen_weights.
+WEIGHT_FILE_TYPES = ('.npy', '.h5', '.hdf5')
 
 
 # ── the options that the scripts share ───────────────────────────────────────
@@ -176,6 +181,43 @@ def open_sinogram(path, dataset, model):
         source.close()
         raise SystemExit(f'{path} holds a sinogram of shape {source.shape}; the model expects {expected}')
     return source
+
+
+# ── the weights and the regularization of the MBIR scripts ───────────────────
+def open_weights(weights, model):
+    """Return the SinogramSource of the weights if weights names a file, and None otherwise."""
+    if weights is None or os.path.splitext(weights)[1].lower() not in WEIGHT_FILE_TYPES:
+        return None
+    return open_sinogram(weights, None, model)
+
+
+def band_weights(weights, weights_source, sino_band, row_lo, row_hi):
+    """Return the weights of the detector rows [row_lo, row_hi), whose sinogram is sino_band.
+
+    weights is None, a weight type of gen_weights, or the name of a file of weights.
+    weights_source is the SinogramSource of that file, or None.  The function returns None if
+    weights is None."""
+    if weights_source is not None:
+        return weights_source.read_rows(row_lo, row_hi)
+    if weights is not None:
+        return mbirtorch.gen_weights(sino_band, weight_type=weights)
+    return None
+
+
+def set_regularization(model, source, weights, weights_source):
+    """Set the regularization parameters of model as recon sets them, and return them.
+
+    The statistics come from the view subsample that recon would take of the sinogram file of
+    source, with the weights of those views.  No data of the size of the model is placed on a
+    device.  weights and weights_source are as in band_weights."""
+    sample = source.view_subsample()
+    if weights_source is not None:
+        sample_weights = weights_source.view_subsample()
+    elif weights is not None:
+        sample_weights = mbirtorch.gen_weights(sample, weight_type=weights)
+    else:
+        sample_weights = None
+    return model.auto_set_regularization_params(sample, weights=sample_weights)
 
 
 # ── the volume on disk ───────────────────────────────────────────────────────

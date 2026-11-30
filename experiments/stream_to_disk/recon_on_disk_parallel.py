@@ -53,9 +53,9 @@ import time
 # on_disk_common sets the allocator option of torch, so this import comes before that of torch.
 from on_disk_common import (
     ProgressFile, add_angle_arguments, add_device_arguments, add_input_arguments, add_output_arguments,
-    apply_device_options, choose_num_parts, compile_mode, finish_output, model_settings, num_parts_for,
-    open_output, open_sinogram, print_plan, print_sizes, print_summary, read_sinogram_shape, run_parts,
-    view_angles)
+    apply_device_options, band_weights, choose_num_parts, compile_mode, finish_output, model_settings,
+    num_parts_for, open_output, open_sinogram, open_weights, print_plan, print_sizes, print_summary,
+    read_sinogram_shape, run_parts, set_regularization, view_angles)
 
 import numpy as np
 
@@ -66,8 +66,6 @@ DEFAULT_ANGLE_SPAN_DEG = 180.0
 PART_NAME = 'band'
 # The name of the method in the attributes of an HDF5 output.
 METHOD = 'MBIR by bands (recon_on_disk_parallel.py)'
-# These file types hold weights.  Any other value of the weights is a weight type of gen_weights.
-WEIGHT_FILE_TYPES = ('.npy', '.h5', '.hdf5')
 
 
 def parse_args(argv=None):
@@ -139,13 +137,6 @@ def blend_ramp(half_overlap):
     return ramp - ramp % 2
 
 
-def open_weights(weights, model):
-    """Return the SinogramSource of the weights if weights names a file, and None otherwise."""
-    if weights is None or os.path.splitext(weights)[1].lower() not in WEIGHT_FILE_TYPES:
-        return None
-    return open_sinogram(weights, None, model)
-
-
 # ── the reconstruction ───────────────────────────────────────────────────────
 def recon_on_disk_parallel(model, sino_file, output_file, weights=None, half_overlap=5, max_iterations=15,
                            stop_threshold_change_pct=0.2, logfile_path='~/.mbirtorch/logs/recon.log',
@@ -169,17 +160,7 @@ def recon_on_disk_parallel(model, sino_file, output_file, weights=None, half_ove
     weights_source = open_weights(weights, model)
     recon_shape = tuple(int(s) for s in model.get_params('recon_shape'))
 
-    # No data of the size of the model is placed on a device.  The regularization statistics
-    # use the view subsample that recon would take, with the weights of those views.
-    sample = source.view_subsample()
-    if weights_source is not None:
-        sample_weights = weights_source.view_subsample()
-    elif weights is not None:
-        sample_weights = mbirtorch.gen_weights(sample, weight_type=weights)
-    else:
-        sample_weights = None
-    regularization = model.auto_set_regularization_params(sample, weights=sample_weights)
-    del sample, sample_weights
+    regularization = set_regularization(model, source, weights, weights_source)
     print_sizes(source.shape, recon_shape)
     print('regularization from the whole sinogram: '
           + ', '.join(f'{k}={v:.4g}' for k, v in regularization.items()), flush=True)
@@ -217,19 +198,13 @@ def recon_on_disk_parallel(model, sino_file, output_file, weights=None, half_ove
         """Return the sinogram rows of the model of band k, and their weights."""
         _lo, _hi, row_lo, row_hi = plan[k]
         sino_band = source.read_rows(row_lo, row_hi)
-        if weights_source is not None:
-            band_weights = weights_source.read_rows(row_lo, row_hi)
-        elif weights is not None:
-            band_weights = mbirtorch.gen_weights(sino_band, weight_type=weights)
-        else:
-            band_weights = None
-        return sino_band, band_weights
+        return sino_band, band_weights(weights, weights_source, sino_band, row_lo, row_hi)
 
     def reconstruct(k, data):
         """Return the reconstruction of band k, and its number of iterations for the record."""
-        sino_band, band_weights = data
+        sino_band, weights_band = data
         band, band_dict = band_model(model, *plan[k]).recon(
-            sino_band, weights=band_weights, max_iterations=max_iterations,
+            sino_band, weights=weights_band, max_iterations=max_iterations,
             stop_threshold_change_pct=stop_threshold_change_pct, logfile_path=part_logs[k],
             print_logs=print_logs)
         return band, {'iterations': int(band_dict['recon_params']['num_iterations'])}

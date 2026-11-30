@@ -1,0 +1,554 @@
+"""The exact slab sweep, which the two sweep scripts of this folder share.
+
+The sweep reconstructs a scan by MBIR, and it converges to the result of ``recon``.  It keeps four
+arrays outside the GPU for the whole run: the volume, the error sinogram, the weights, and the
+diagonal of the Hessian of the data term.  The error sinogram is the sinogram minus the projection
+of the volume.  The arrays stay in host memory, or in files of a work folder.
+
+The volume is divided into slabs of slices, and the detector rows that measure a slab are its
+band.  In each iteration the sweep visits the slabs in order along the axis.  A visit copies the
+slab, its part of the Hessian diagonal, and its band of the error sinogram and of the weights to
+the GPU.  It runs one iteration of the solver of ``recon`` on the slab.  In the prior, the slice
+next to each end of the slab keeps its value.  The visit then copies the slab and its band of the
+error sinogram back.
+
+Only the rows of its band measure a slab.  Each visit therefore lowers the cost function of
+``recon``, and the error sinogram stays equal to the sinogram minus the projection of the volume.
+The sweeps converge to the result of ``recon``.  In cone beam, thin slabs need more iterations
+than ``recon``, because a ray crosses the slices of several slabs.
+
+The start is the start of ``recon``: the direct reconstruction, scaled to fit the sinogram.  The
+sweep computes it one slab at a time.  The sweep stops when the relative change of the volume in
+one iteration is below a threshold, as ``recon`` stops, or after a given number of iterations.
+
+The fixed slices enter through the halo arguments of the qGGMRF prior of the package, which the
+multi-GPU path uses for the boundary slices of a device.  This module replaces
+``mbirtorch._sharding.exchange_qggmrf_halos`` during each visit, so that a model on one device
+receives the fixed slices.  For this reason, every visit runs on one device.  The module also
+calls the private method ``TomographyModel._vcd_recon``, which runs the iterations of ``recon``.
+"""
+
+import math
+import os
+import time
+from concurrent.futures import ThreadPoolExecutor
+
+# on_disk_common sets the allocator option of torch, so this import comes before that of torch.
+from on_disk_common import (
+    FLOAT_BYTES, GB, VolumeSink, band_weights, choose_num_parts, gpu_peaks, model_settings, num_parts_for,
+    open_sinogram, open_weights, peak_host_bytes, print_plan, print_sizes, save_json, set_regularization,
+    start_gpu_peaks, write_recon_attributes)
+
+import numpy as np
+import torch
+
+from mbirtorch import _sharding, vcd_utils
+
+# The disk test on gilbreth scratch moved 0.82 GiB/s with 8 threads and 0.65 GiB/s with 1 thread.
+DEFAULT_IO_THREADS = 8
+# A read or write of a block of slices is divided into pieces of this many bytes, one for each
+# thread of the pool.
+IO_PIECE_BYTES = 64 * 1024 ** 2
+# The initialization reads this many detector rows of the sinogram at one time.
+INIT_ROW_BLOCK = 16
+# The arrays of the store.  x is the volume, h the Hessian diagonal, e the error sinogram, and w
+# the weights.
+VOLUME_NAMES = ('x', 'h')
+SINOGRAM_NAMES = ('e', 'w')
+# The default settings of recon.
+DEFAULT_MAX_ITERATIONS = 15
+DEFAULT_STOP_PCT = 0.2
+
+
+# ── the options of the sweep scripts ─────────────────────────────────────────
+def add_sweep_arguments(parser):
+    """Add the option groups 'output' and 'reconstruction' of the sweep scripts to parser."""
+    out = parser.add_argument_group('output')
+    out.add_argument('--output', required=True, help='reconstruction file: .h5 (export_recon_hdf5 layout) or .npy')
+    out.add_argument('--work-dir',
+                     help='folder for the files of the volume, the error sinogram, the weights, and the Hessian '
+                          'diagonal (default: hold them in host memory)')
+    out.add_argument('--io-threads', type=int, default=DEFAULT_IO_THREADS,
+                     help='threads that read and write the files of --work-dir (default %(default)s)')
+    rec = parser.add_argument_group('reconstruction')
+    rec.add_argument('--weights', default='none',
+                     help="'none' (default), 'transmission', 'transmission_root', or a .npy or .h5 file")
+    rec.add_argument('--max-iterations', type=int, default=DEFAULT_MAX_ITERATIONS)
+    rec.add_argument('--stop-pct', type=float, default=DEFAULT_STOP_PCT,
+                     help='stop when the relative change of the volume in one iteration is below this percent '
+                          '(default %(default)s; 0 runs exactly max-iterations)')
+    rec.add_argument('--sharpness', type=float, default=1.0)
+    rec.add_argument('--snr-db', type=float, default=30.0)
+    rec.add_argument('--positivity', action='store_true')
+    rec.add_argument('--seed', type=int, help='seed of the pixel partitions and of the order of their subsets')
+
+
+def check_one_device(args):
+    """Stop if the device options ask for more than one device."""
+    if (args.num_gpus is not None and args.num_gpus > 1) or (args.devices and len(args.devices.split(',')) > 1):
+        raise SystemExit('the sweep runs each slab on one device; give one device')
+
+
+def apply_model_options(model, args):
+    """Apply the options --sharpness, --snr-db, and --positivity to model."""
+    model.set_params(sharpness=args.sharpness, snr_db=args.snr_db, positivity_flag=args.positivity, verbose=1,
+                     no_warning=True)
+
+
+def sweep_keywords(args):
+    """Return the keyword arguments of recon_sweep_on_disk that the options give."""
+    return {'weights': None if args.weights == 'none' else args.weights, 'max_iterations': args.max_iterations,
+            'stop_threshold_change_pct': args.stop_pct, 'slices_per_section': args.slices_per_section,
+            'work_dir': args.work_dir, 'io_threads': args.io_threads, 'dataset': args.dataset, 'seed': args.seed}
+
+
+# ── the four arrays of the sweep ─────────────────────────────────────────────
+def _read_exact(fd, view, offset):
+    """Read len(view) bytes at offset of the file fd into the memoryview view."""
+    done = 0
+    while done < len(view):
+        count = os.preadv(fd, [view[done:]], offset + done)
+        if count == 0:
+            raise EOFError(f'the work file ends before offset {offset + done}')
+        done += count
+
+
+def _write_exact(fd, view, offset):
+    """Write the bytes of the memoryview view at offset of the file fd."""
+    done = 0
+    while done < len(view):
+        done += os.pwritev(fd, [view[done:]], offset + done)
+
+
+class SlabStore:
+    """Holds the volume, the Hessian diagonal, the error sinogram, and the weights of a sweep.
+
+    The methods read_slab and write_slab move the data of one slab.  The other methods read and
+    write any block of slices or band of rows, for the initialization and for the output.
+
+    Without work_dir, the arrays are numpy arrays in host memory.  With work_dir, they are files in
+    that folder, which the store reads and writes with os.preadv and os.pwritev in a pool of
+    io_threads threads.  The store then runs every read and write in one background thread, in the
+    order of the calls.  prefetch(k) starts the read of slab k there, so that the read runs while
+    the GPU computes the slab before it.  write_slab returns at once, so that the write runs while
+    the GPU computes the next slab.  A prefetched read can start before the write of the slab
+    before it, so read_slab copies the parts that this write changes from the last written slab.
+
+    plan holds one (slice_lo, slice_hi, row_lo, row_hi) tuple for each slab.  A block of the
+    volume has the axes (slice, row, col), so that a slab is one block of its file.  A band of the
+    sinogram has the axes (view, detector row, channel)."""
+
+    def __init__(self, plan, recon_shape, sinogram_shape, has_weights, work_dir=None,
+                 io_threads=DEFAULT_IO_THREADS, file_stem='sweep'):
+        num_rows, num_cols, num_slices = (int(s) for s in recon_shape)
+        self.plan = plan
+        self.shapes = {'x': (num_slices, num_rows, num_cols), 'h': (num_slices, num_rows, num_cols),
+                       'e': tuple(int(s) for s in sinogram_shape)}
+        if has_weights:
+            self.shapes['w'] = self.shapes['e']
+        self.in_files = work_dir is not None
+        self._last = None
+        self._pending = {}
+        if self.in_files:
+            os.makedirs(work_dir, exist_ok=True)
+            self.paths = {name: os.path.join(work_dir, f'{file_stem}_{name}.f32') for name in self.shapes}
+            self.fds = {}
+            for name, shape in self.shapes.items():
+                fd = os.open(self.paths[name], os.O_RDWR | os.O_CREAT | os.O_TRUNC, 0o644)
+                # The new file reads as zeros.
+                os.ftruncate(fd, math.prod(shape) * FLOAT_BYTES)
+                self.fds[name] = fd
+            self._pool = ThreadPoolExecutor(max_workers=io_threads)
+            # A pool of one thread runs its tasks in the order in which they were submitted.
+            self._queue = ThreadPoolExecutor(max_workers=1)
+        else:
+            self.arrays = {name: np.zeros(shape, dtype=np.float32) for name, shape in self.shapes.items()}
+
+    @property
+    def has_weights(self):
+        return 'w' in self.shapes
+
+    # The methods that run in the background thread.
+    def _pieces(self, name, lo, hi, buffer):
+        """Return the (file offset, memoryview) pairs of slices or rows [lo, hi) of the array name
+        and of the contiguous buffer that holds them."""
+        flat = memoryview(buffer).cast('B')
+        if name in VOLUME_NAMES:
+            slice_bytes = math.prod(self.shapes[name][1:]) * FLOAT_BYTES
+            total = (hi - lo) * slice_bytes
+            return [(lo * slice_bytes + a, flat[a:min(a + IO_PIECE_BYTES, total)])
+                    for a in range(0, total, IO_PIECE_BYTES)]
+        num_views, num_rows, num_channels = self.shapes[name]
+        band_bytes = (hi - lo) * num_channels * FLOAT_BYTES
+        return [((view * num_rows + lo) * num_channels * FLOAT_BYTES, flat[view * band_bytes:(view + 1) * band_bytes])
+                for view in range(num_views)]
+
+    def _block_shape(self, name, lo, hi):
+        shape = self.shapes[name]
+        return (hi - lo,) + shape[1:] if name in VOLUME_NAMES else (shape[0], hi - lo, shape[2])
+
+    def _read_now(self, name, lo, hi):
+        if not self.in_files:
+            array = self.arrays[name]
+            return np.array(array[lo:hi] if name in VOLUME_NAMES else array[:, lo:hi], dtype=np.float32)
+        buffer = np.empty(self._block_shape(name, lo, hi), dtype=np.float32)
+        fd = self.fds[name]
+        list(self._pool.map(lambda piece: _read_exact(fd, piece[1], piece[0]), self._pieces(name, lo, hi, buffer)))
+        return buffer
+
+    def _write_now(self, name, lo, block):
+        block = np.ascontiguousarray(block, dtype=np.float32)
+        if not self.in_files:
+            if name in VOLUME_NAMES:
+                self.arrays[name][lo:lo + block.shape[0]] = block
+            else:
+                self.arrays[name][:, lo:lo + block.shape[1]] = block
+            return
+        hi = lo + (block.shape[0] if name in VOLUME_NAMES else block.shape[1])
+        fd = self.fds[name]
+        list(self._pool.map(lambda piece: _write_exact(fd, piece[1], piece[0]), self._pieces(name, lo, hi, block)))
+
+    def _read_slab_now(self, k):
+        slice_lo, slice_hi, row_lo, row_hi = self.plan[k]
+        num_slices = self.shapes['x'][0]
+        # The slab and the slice next to each of its ends.
+        first, last = max(slice_lo - 1, 0), min(slice_hi + 1, num_slices)
+        block = self._read_now('x', first, last)
+        return {'x': block[slice_lo - first:slice_hi - first],
+                'below': block[0] if slice_lo > 0 else None,
+                'above': block[-1] if slice_hi < num_slices else None,
+                'h': self._read_now('h', slice_lo, slice_hi),
+                'e': self._read_now('e', row_lo, row_hi),
+                'w': self._read_now('w', row_lo, row_hi) if self.has_weights else None}
+
+    def _run(self, function, *args):
+        """Run function(*args) after the reads and writes that were asked for before, and return
+        its result."""
+        if not self.in_files:
+            return function(*args)
+        return self._queue.submit(function, *args).result()
+
+    # The methods for the initialization and the output.
+    def read(self, name, lo, hi):
+        """Return the slices or the detector rows [lo, hi) of the array name, as a new array."""
+        return self._run(self._read_now, name, lo, hi)
+
+    def write(self, name, lo, block):
+        """Write block to the array name, from slice or detector row lo on."""
+        self._run(self._write_now, name, lo, block)
+
+    # The methods of the sweep.
+    def prefetch(self, k):
+        """Start the read of slab k.  The call has no effect if the arrays are in host memory."""
+        if self.in_files and k not in self._pending:
+            self._pending[k] = self._queue.submit(self._read_slab_now, k)
+
+    def read_slab(self, k):
+        """Return the data of slab k as a dict of new arrays: the slab 'x', the slices 'below'
+        and 'above' its ends (None at an end of the volume), its part 'h' of the Hessian diagonal,
+        and its bands 'e' and 'w' of the error sinogram and of the weights ('w' is None without
+        weights)."""
+        future = self._pending.pop(k, None)
+        data = future.result() if future is not None else self._run(self._read_slab_now, k)
+        if self.in_files and self._last is not None:
+            self._copy_last_write(k, data)
+        return data
+
+    def write_slab(self, k, x_block, e_band):
+        """Write the slab x_block (slice, row, col) and its band e_band of the error sinogram."""
+        slice_lo, _slice_hi, row_lo, _row_hi = self.plan[k]
+        if self.in_files:
+            self._last = (k, x_block, e_band)
+            self._queue.submit(self._write_now, 'x', slice_lo, x_block)
+            self._queue.submit(self._write_now, 'e', row_lo, e_band)
+        else:
+            self._write_now('x', slice_lo, x_block)
+            self._write_now('e', row_lo, e_band)
+
+    def _copy_last_write(self, k, data):
+        """Copy into the data of slab k the values of the last written slab that overlap it."""
+        last_k, x_last, e_last = self._last
+        a, b, ra, rb = self.plan[last_k]
+        slice_lo, slice_hi, row_lo, row_hi = self.plan[k]
+        lo, hi = max(slice_lo, a), min(slice_hi, b)
+        if lo < hi:
+            data['x'][lo - slice_lo:hi - slice_lo] = x_last[lo - a:hi - a]
+        if data['below'] is not None and a <= slice_lo - 1 < b:
+            data['below'][...] = x_last[slice_lo - 1 - a]
+        if data['above'] is not None and a <= slice_hi < b:
+            data['above'][...] = x_last[slice_hi - a]
+        lo, hi = max(row_lo, ra), min(row_hi, rb)
+        if lo < hi:
+            data['e'][:, lo - row_lo:hi - row_lo] = e_last[:, lo - ra:hi - ra]
+
+    def finish(self):
+        """Wait for every read and write, drop the prefetched reads, and force the files to the
+        storage."""
+        if self.in_files:
+            self._run(lambda: None)
+            self._pending.clear()
+            for fd in self.fds.values():
+                os.fsync(fd)
+
+    def close(self, remove=True):
+        """Close the files, and remove them unless remove is False."""
+        if not self.in_files:
+            self.arrays.clear()
+            return
+        self.finish()
+        self._queue.shutdown()
+        self._pool.shutdown()
+        for name, fd in self.fds.items():
+            os.close(fd)
+            if remove:
+                os.remove(self.paths[name])
+
+
+# ── one visit on the GPU ─────────────────────────────────────────────────────
+class FixedSlices:
+    """Within a with block, a model on one device receives below and above as the slices next to
+    the two ends of its volume.  Each slice is a tensor of shape (rows * cols,) on the device of
+    the model, or None at an end of the whole volume.  The prior treats None as a reflected
+    boundary, as recon does at the ends of the volume."""
+
+    def __init__(self, below, above):
+        self.halos = ([below], [above])
+
+    def __enter__(self):
+        self.saved = _sharding.exchange_qggmrf_halos
+        _sharding.exchange_qggmrf_halos = lambda shards, dev2dev_safe=True: self.halos
+        return self
+
+    def __exit__(self, *exc):
+        _sharding.exchange_qggmrf_halos = self.saved
+        return False
+
+
+def _one_tensor(value):
+    """Return the tensor of a container with one shard, or value itself if it is a tensor."""
+    return value.tensors[0] if isinstance(value, _sharding.Shards) else value
+
+
+def visit(part, data, partitions, partition_index, rng):
+    """Run one iteration of the solver of recon on one slab, and return the new slab, its new band
+    of the error sinogram, the L1 norm of the change of the slab, and the L1 norm of the new slab.
+
+    part is the model of the slab and its band.  data is the dict of SlabStore.read_slab.
+    partitions are the pixel partitions of the run, and partition_index is the index of the
+    partition of this iteration.  rng draws the order of the subsets."""
+    device = part.torch_device
+
+    def to_device(array):
+        return None if array is None else torch.from_numpy(array).to(device)
+
+    # The volume arrays arrive with the axes (slice, row, col), and the solver takes
+    # (row, col, slice).  The transposes run on the device.
+    x = to_device(data['x']).permute(1, 2, 0).contiguous()
+    h = to_device(data['h']).permute(1, 2, 0).contiguous()
+    e = to_device(data['e'])
+    w = to_device(data['w'])
+    below = None if data['below'] is None else to_device(data['below']).reshape(-1)
+    above = None if data['above'] is None else to_device(data['above']).reshape(-1)
+    with torch.no_grad(), FixedSlices(below, above):
+        old_l1 = float(x.abs().sum())
+        slab, stats, checkpoint = part._vcd_recon(
+            e, partitions, np.array([partition_index]), 0, weights=w, init_recon=x, init_error_sinogram=e,
+            fm_hessian=h, return_checkpoint=True, rng=rng)
+        slab = _one_tensor(slab)
+        slab_l1 = float(slab.abs().sum())
+        # stats[2] holds the L1 norm of the change divided by the L1 norm of the new slab.  If the
+        # new slab is zero, the change is the old slab.
+        change_l1 = float(stats[2][0]) * slab_l1 if slab_l1 > 0 else old_l1
+        x_new = slab.permute(2, 0, 1).contiguous().cpu().numpy()
+        e_new = _one_tensor(checkpoint['error_sinogram']).cpu().numpy()
+    return x_new, e_new, change_l1, slab_l1
+
+
+# ── the start of the sweep ───────────────────────────────────────────────────
+def _to_numpy(array):
+    array = _one_tensor(array)
+    return array.detach().cpu().numpy() if torch.is_tensor(array) else np.asarray(array)
+
+
+def initialize(store, plan, parts, source, weights, weights_source):
+    """Fill store with the start of recon, and return the scale factor alpha.
+
+    The start is the direct reconstruction of the scan, scaled by the factor alpha that fits its
+    projection best to the sinogram in the weighted norm.  The store then holds this volume, its
+    error sinogram, the weights, and the Hessian diagonal for the weights.  Each is computed one
+    slab at a time, and the sums of alpha run in double precision."""
+    num_rows = source.shape[1]
+    # The direct reconstruction of each slab, and the sum of the projections of the slabs in the
+    # store of the error sinogram, which starts at zero.
+    for k, (slice_lo, slice_hi, row_lo, row_hi) in enumerate(plan):
+        part = parts[k]
+        sino_band = source.read_rows(row_lo, row_hi)
+        weights_band = band_weights(weights, weights_source, sino_band, row_lo, row_hi)
+        if weights_band is not None:
+            store.write('w', row_lo, weights_band)
+        slab = _to_numpy(part.recon_direct(sino_band))
+        projection = store.read('e', row_lo, row_hi)
+        projection += _to_numpy(part.forward_project(slab))
+        store.write('e', row_lo, projection)
+        indices = part.full_indices_device() if part.get_params('use_ror_mask') else None
+        hessian = _to_numpy(part.compute_hessian_diagonal(weights=weights_band, indices=indices))
+        store.write('x', slice_lo, np.transpose(slab, (2, 0, 1)))
+        store.write('h', slice_lo, np.transpose(hessian, (2, 0, 1)))
+        del sino_band, weights_band, slab, projection, hessian
+
+    # alpha = <w f, y> / <w f, f>, where f is the projection of the direct reconstruction.
+    numerator, denominator = 0.0, 0.0
+    for row_lo in range(0, num_rows, INIT_ROW_BLOCK):
+        row_hi = min(row_lo + INIT_ROW_BLOCK, num_rows)
+        y = source.read_rows(row_lo, row_hi).astype(np.float64)
+        f = store.read('e', row_lo, row_hi).astype(np.float64)
+        wf = f * store.read('w', row_lo, row_hi) if store.has_weights else f
+        numerator += float(np.sum(wf * y))
+        denominator += float(np.sum(wf * f))
+    alpha = numerator / denominator if denominator > 0 else 1.0
+
+    # The error sinogram y - alpha f, and the scaled volume.
+    for row_lo in range(0, num_rows, INIT_ROW_BLOCK):
+        row_hi = min(row_lo + INIT_ROW_BLOCK, num_rows)
+        f = store.read('e', row_lo, row_hi)
+        store.write('e', row_lo, source.read_rows(row_lo, row_hi) - np.float32(alpha) * f)
+    for slice_lo, slice_hi, _row_lo, _row_hi in plan:
+        store.write('x', slice_lo, np.float32(alpha) * store.read('x', slice_lo, slice_hi))
+    return alpha
+
+
+# ── the reconstruction ───────────────────────────────────────────────────────
+def prepare_model(model):
+    """Put model on one device, and stop if it already has several devices.  Every slab model
+    takes its devices from model."""
+    if model.device_layout_is_automatic:
+        model.configure_devices(1)
+    elif len(model.sino_placement.devices) > 1:
+        raise SystemExit('the sweep runs each slab on one device; configure the model with one device')
+
+
+def recon_sweep_on_disk(model, sino_file, output_file, plan_of, part_model_of, part_name, method, weights=None,
+                        max_iterations=DEFAULT_MAX_ITERATIONS, stop_threshold_change_pct=DEFAULT_STOP_PCT,
+                        slices_per_section=None, work_dir=None, io_threads=DEFAULT_IO_THREADS, dataset=None,
+                        seed=None, keep_work_files=False):
+    """Reconstruct the scan of model by MBIR with the exact slab sweep, from sino_file to
+    output_file.  A sweep script of this folder calls this function with the two functions of its
+    geometry.  The function returns the record of the run, which it also writes beside the output.
+
+    plan_of(count) returns one (slice_lo, slice_hi, row_lo, row_hi) tuple for each of count slabs,
+    where the rows are the band of the slab.  The band must hold every detector row that measures
+    the slab.  part_model_of(slice_lo, slice_hi, row_lo, row_hi) returns the model of a slab and
+    its band.  part_name is the name of a slab in the messages, and method is the name of the
+    method in the attributes of an HDF5 output.
+
+    model is the model of the whole scan.  The function puts it on one device if its devices are
+    chosen automatically.  If its auto_regularize_flag is True, the function sets its
+    regularization parameters from a view subsample of the sinogram file.  weights is None, a
+    weight type of gen_weights, or the name of a file of weights with the shape of the sinogram.
+    max_iterations and stop_threshold_change_pct are the arguments of recon.
+    slices_per_section sets the largest number of slices of a slab.  If it is None, the function
+    takes the smallest number of slabs that the memory check of the package accepts, which gives
+    the thickest slabs.  With work_dir, the volume, the error sinogram, the weights, and the Hessian
+    diagonal are files in that folder, and io_threads threads read and write them.  The function
+    removes the files at the end, unless keep_work_files is True.  Without work_dir, the arrays
+    are in host memory.  dataset names the dataset of an HDF5 sinogram.  seed sets the generator of
+    the pixel partitions and of the order of their subsets."""
+    t_start = time.time()
+    prepare_model(model)
+    source = open_sinogram(sino_file, dataset, model)
+    weights_source = open_weights(weights, model)
+    recon_shape = tuple(int(s) for s in model.get_params('recon_shape'))
+    num_slices = recon_shape[2]
+    regularization = set_regularization(model, source, weights, weights_source)
+    print_sizes(source.shape, recon_shape)
+    print('regularization from the whole sinogram: '
+          + ', '.join(f'{key}={value:.4g}' for key, value in regularization.items()), flush=True)
+
+    call_arrays = {'weights': 'supplied'} if weights is not None else {}
+    num_parts = num_parts_for(slices_per_section, num_slices)
+    if num_parts is None:
+        num_parts = choose_num_parts(model, plan_of, part_model_of, num_slices, part_name, workload='recon',
+                                     **call_arrays)
+    plan = plan_of(num_parts)
+    if any(row_hi <= row_lo for _lo, _hi, row_lo, row_hi in plan):
+        raise SystemExit(f'a {part_name} of {num_parts} is measured by no detector row; use fewer {part_name}s')
+    print_plan(plan, part_name, source.shape[1])
+    parts = []
+    for part in plan:
+        part_model = part_model_of(*part)
+        part_model.set_params(auto_regularize_flag=False, verbose=0, no_warning=True)
+        # The model of a slab prints only its warnings, and it writes no log file.
+        part_model.setup_logger(logfile_path=None, print_logs=True)
+        parts.append(part_model)
+
+    record_path = os.path.splitext(output_file)[0] + '_progress.json'
+    config = {'num_parts': num_parts, 'plan': [list(part) for part in plan], 'weights': weights,
+              'max_iterations': max_iterations, 'stop_threshold_change_pct': stop_threshold_change_pct,
+              'seed': seed, 'work_dir': work_dir, 'model_params': model_settings(model)}
+    record = {'config': config, 'iterations': [], 'finished': False}
+    save_json(record_path, record)
+
+    stem = os.path.splitext(os.path.basename(output_file))[0]
+    store = SlabStore(plan, recon_shape, source.shape, weights is not None, work_dir=work_dir,
+                      io_threads=io_threads, file_stem=stem)
+    try:
+        t_init = time.time()
+        alpha = initialize(store, plan, parts, source, weights, weights_source)
+        record['initialization'] = {'alpha': alpha, 'seconds': round(time.time() - t_init, 1)}
+        print(f'start: scaled direct reconstruction, alpha {alpha:.6g}, {time.time() - t_init:.0f} s', flush=True)
+
+        # recon draws the partitions first, and then the order of the subsets in each iteration.
+        rng = np.random.default_rng(seed)
+        granularity, sequence, use_ror_mask = model.get_params(['granularity', 'partition_sequence', 'use_ror_mask'])
+        partitions = vcd_utils.gen_set_of_pixel_partitions(
+            recon_shape, granularity, device=parts[0].torch_device, use_ror_mask=use_ror_mask, rng=rng)
+        sequence = vcd_utils.gen_partition_sequence(sequence, max_iterations=max_iterations)
+
+        for iteration in range(max_iterations):
+            t_iteration = time.time()
+            change_l1, recon_l1, visit_seconds, peaks = 0.0, 0.0, [], []
+            for k in range(num_parts):
+                t_visit = time.time()
+                data = store.read_slab(k)
+                if k + 1 < num_parts or iteration + 1 < max_iterations:
+                    store.prefetch((k + 1) % num_parts)
+                start_gpu_peaks()
+                x_new, e_new, change, norm = visit(parts[k], data, partitions, sequence[iteration], rng)
+                peaks.append(gpu_peaks()[0])
+                del data
+                store.write_slab(k, x_new, e_new)
+                change_l1 += change
+                recon_l1 += norm
+                visit_seconds.append(round(time.time() - t_visit, 2))
+            change_pct = 100.0 * change_l1 / recon_l1 if recon_l1 > 0 else 0.0
+            entry = {'iteration': iteration + 1, 'change_pct': change_pct,
+                     'seconds': round(time.time() - t_iteration, 2), 'visit_seconds': visit_seconds,
+                     'gpu_peak_GiB': peaks, 'peak_host_rss_GB': round(peak_host_bytes() / GB, 1)}
+            record['iterations'].append(entry)
+            save_json(record_path, record)
+            print(f'iteration {iteration + 1}: change {change_pct:.3f}%, {entry["seconds"]:.1f} s', flush=True)
+            if change_pct < stop_threshold_change_pct:
+                break
+
+        store.finish()
+        sink = VolumeSink(output_file, recon_shape, resume=False)
+        for slice_lo, slice_hi, _row_lo, _row_hi in plan:
+            sink.write(np.transpose(store.read('x', slice_lo, slice_hi), (1, 2, 0)), slice_lo)
+        if sink.is_hdf5:
+            recon_params = {'method': method, 'num_parts': num_parts, 'weights': weights,
+                            'max_iterations': max_iterations, 'num_iterations': len(record['iterations']),
+                            'stop_threshold_change_pct': stop_threshold_change_pct}
+            write_recon_attributes(sink, model.get_recon_dict(recon_params=recon_params, save_log=False))
+        sink.close()
+    finally:
+        store.close(remove=not keep_work_files)
+        source.close()
+        if weights_source is not None:
+            weights_source.close()
+
+    record['finished'] = True
+    record['seconds'] = round(time.time() - t_start, 1)
+    save_json(record_path, record)
+    print(f'\nfinished: {len(record["iterations"])} iteration(s) of {num_parts} {part_name}(s), '
+          f'{record["seconds"]:.0f} s, peak host RSS {peak_host_bytes() / GB:.0f} GB; output {output_file}')
+    return record
