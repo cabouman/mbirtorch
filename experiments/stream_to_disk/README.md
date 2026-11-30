@@ -19,6 +19,7 @@ hand.  The scripts use one of two methods.
 | `recon_sweep_on_disk_cone.py` | MBIR of a circular cone-beam scan by the exact slab sweep.  The result converges to that of `recon`. |
 | `make_synthetic_parallel_sinogram.py` | Phantom sinogram for the parallel-beam scripts, and comparison of a reconstruction with the phantom. |
 | `make_synthetic_cone_sinogram.py` | Phantom sinogram for the cone-beam script, and comparison of a reconstruction with the phantom. |
+| `make_volumax_sinogram.py` | Sinogram file and geometry options of a VoluMax scan, one batch of views at a time. |
 | `check_recon_direct_on_disk.py` | Comparison of the two direct scripts with `recon_direct` of the whole volume, on small scans. |
 | `check_recon_sweep_on_disk.py` | Comparison of the two sweep scripts with `recon`, and checks of their arrays, on small scans. |
 | `on_disk_common.py` | Code that the reconstruction scripts share. |
@@ -192,20 +193,36 @@ run on a CPU, add `--devices cpu --compile-off --slices-per-section 48` to the s
 above, and add `--devices cpu --compile-off` to the first.
 
 The script writes the output after the last iteration.  The record `<output name>_progress.json`
-holds the settings, the change of the volume in each iteration, and the time and the peak GPU
-memory of each visit.  The scripts have no `--resume`.  A process that is killed while it writes
+holds the settings and, for each iteration, the change of the volume, the weighted squared error
+of the error sinogram, the time, the peak memory of the GPU and of the host, and the size and the
+time of the reads and writes of the work files.  It also holds the time of each step of each
+visit.  The scripts have no `--resume`.  A process that is killed while it writes
 a slab can leave a volume and an error sinogram that do not agree, so an interrupted run must
 start again.  The script removes its work files at the end.
 
 The work folder holds two arrays of the size of the volume and one or two arrays of the size of
 the sinogram, in float32.  The GPU holds the data of one slab.  With `--work-dir`, the host holds
-the data of about three slabs: the slab on the GPU, the next slab, and the last slab, which is
-still being written.
+the data of one slab and the new slab and band of one visit at one time.  A visit releases the
+host copy of its slab once the slab is on the GPU, and it starts the read of the next slab then.
 
 Every visit runs on one device, and the scripts refuse more than one device.  The fixed slices
 enter the prior through the function that exchanges the boundary slices of the devices in a
 run on several GPUs.  The scripts replace this function during a visit, and the replacement
 works for a model on one device only.
+
+## Measured scans: `make_volumax_sinogram.py`
+
+The scripts read one sinogram file.  `make_volumax_sinogram.py` writes this file for a VoluMax
+scan, which stores one file for each view.  It computes the sinogram of
+`mbirtorch.preprocess.volumax.get_sino_and_model`, one batch of views at a time, so it can convert
+a scan that is larger than host memory.  It also writes the view angles and a record with the
+geometry options of the cone-beam scripts.  With `--check`, it compares its sinogram and its model
+with those of `get_sino_and_model`, which holds the whole scan in host memory.
+
+```bash
+python make_volumax_sinogram.py SCAN_DIR small.npy --downsample 4,4 --view-step 4 --check
+python make_volumax_sinogram.py SCAN_DIR sino.npy
+```
 
 ## Tests
 

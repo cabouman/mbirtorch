@@ -13,7 +13,9 @@ scan and for a parallel-beam scan.  It runs ``recon_sweep_on_disk_cone.py`` and
             more than the tolerance.  This shows that the comparison detects a difference.
   error     After a sweep of several slabs, the error sinogram in the work folder must equal
             the sinogram minus the projection of the output volume.  This holds only if the band
-            of each slab holds every detector row that the slab touches.
+            of each slab holds every detector row that the slab touches.  The weighted squared
+            error in the record of the last iteration must equal its value for this error
+            sinogram.
   files     A sweep whose arrays are files of ``--work-dir`` must give the same output as a
             sweep whose arrays are in host memory.  The check uses two numbers of slabs.
 
@@ -122,6 +124,19 @@ def iteration_count(output_path):
         return len(json.load(f)['iterations'])
 
 
+def record_sq_error(record, error_sino, work_dir, has_weights):
+    """Return the weighted squared error of error_sino over the rows that the record of the run
+    counts.  The weights are those of the work folder."""
+    weights = np.fromfile(os.path.join(work_dir, 'error_w.f32'), dtype=np.float32).reshape(error_sino.shape) \
+        if has_weights else np.ones_like(error_sino)
+    total = 0.0
+    for (_slice_lo, _slice_hi, row_lo, _row_hi), count in zip(record['config']['plan'],
+                                                              record['config']['counted_rows']):
+        band = error_sino[:, row_lo:row_lo + count].astype(np.float64)
+        total += float(np.sum(weights[:, row_lo:row_lo + count] * band * band))
+    return total
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split('\n\n')[0])
     parser.add_argument('--devices', default='cpu', help="device for every run (default %(default)s)")
@@ -176,7 +191,7 @@ def main():
             error_path = os.path.join(folder, 'error.npy')
             sweep_model = scan_model(script, options, shape)
             with contextlib.redirect_stdout(io.StringIO()):
-                function(sweep_model, sino_path, error_path, weights=None if weights == 'none' else weights,
+                record = function(sweep_model, sino_path, error_path, weights=None if weights == 'none' else weights,
                          max_iterations=SWEEP_ITERATIONS, stop_threshold_change_pct=0,
                          slices_per_section=-(-num_slices // error_slabs), work_dir=work_dir, seed=SEED,
                          keep_work_files=True)
@@ -188,8 +203,13 @@ def main():
             difference = float(np.abs(error_sino - expected).max() / np.abs(sino).max())
             check(difference <= TOLERANCE, f'{name}, error: the error sinogram differs by {difference:.2e}')
             check(np.array_equal(work_volume, x_error), f'{name}, error: the output differs from the work volume')
+            sq_error = record_sq_error(record, error_sino, work_dir, weights != 'none')
+            sq_difference = abs(record['iterations'][-1]['weighted_sq_error'] - sq_error) / sq_error
+            check(sq_difference <= TOLERANCE,
+                  f'{name}, error: the weighted squared error of the record differs by {sq_difference:.2e}')
             print(f'{name}, error: after {SWEEP_ITERATIONS} iterations of {error_slabs} slabs, the error sinogram '
-                  f'differs from the sinogram minus the projection of the output by {difference:.1e}')
+                  f'differs from the sinogram minus the projection of the output by {difference:.1e}, and the '
+                  f'weighted squared error of the record by {sq_difference:.1e}')
 
             # files: the work folder against host memory.
             for num_slabs in FILE_SLABS:

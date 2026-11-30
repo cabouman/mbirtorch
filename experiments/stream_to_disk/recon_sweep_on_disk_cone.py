@@ -29,8 +29,9 @@ several slabs.
 
 Output.  The output file has the layout of the output of ``recon_direct_on_disk_cone.py``.  The
 script writes it after the last iteration.  A record beside the output,
-``<output name>_progress.json``, holds the settings, the change of each iteration, and the time
-of each visit.  The script cannot resume an interrupted run.
+``<output name>_progress.json``, holds the settings and, for each iteration, the change of the
+volume, the weighted squared error, the time, and the peak memory of the GPU and of the host.
+on_disk_sweep.py lists the other entries.  The script cannot resume an interrupted run.
 
 Limits.  Every slab runs on one device.  The script supports circular scans only.
 """
