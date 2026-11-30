@@ -17,7 +17,10 @@ scan and for a parallel-beam scan.  It runs ``recon_sweep_on_disk_cone.py`` and
             error in the record of the last iteration must equal its value for this error
             sinogram.
   files     A sweep whose arrays are files of ``--work-dir`` must give the same output as a
-            sweep whose arrays are in host memory.  The check uses two numbers of slabs.
+            sweep whose arrays are in host memory.  The check uses two numbers of slabs.  On
+            the CPU the two outputs must be equal.  On a GPU they must agree within the
+            tolerance, because the GPU projections add their terms in an order that changes
+            from run to run.
 
 A sweep of several slabs does not give the result of ``recon`` after the same number of
 iterations, so no check compares the two.  The study of the method showed on the CPU and on the
@@ -219,10 +222,13 @@ def main():
                     + section_option(num_slices, num_slabs)
                 run_script(script, sweep + ['--output', memory_path])
                 run_script(script, sweep + ['--output', files_path, '--work-dir', work_dir])
-                same = np.array_equal(np.load(memory_path), np.load(files_path))
-                check(same, f'{name}, files: {num_slabs} slabs give a different output with --work-dir')
-                print(f'{name}, files: with {num_slabs} slabs, the output with --work-dir '
-                      f'{"equals" if same else "DIFFERS FROM"} the output in host memory')
+                x_memory, x_files = np.load(memory_path), np.load(files_path)
+                difference = largest_difference(x_files, x_memory)
+                same = np.array_equal(x_memory, x_files) if args.devices == 'cpu' else difference <= TOLERANCE
+                check(same, f'{name}, files: {num_slabs} slabs give an output with --work-dir that differs by '
+                            f'{difference:.2e}')
+                print(f'{name}, files: with {num_slabs} slabs, the output with --work-dir differs from the output '
+                      f'in host memory by {difference:.1e}')
 
     if failures:
         raise SystemExit(f'{len(failures)} check(s) failed')
