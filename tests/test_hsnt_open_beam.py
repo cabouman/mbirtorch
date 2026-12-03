@@ -45,19 +45,6 @@ def _nll(T, W, H):
 
 
 @pytest.mark.parametrize("mode", ["full", "stream"])
-def test_an_equal_open_beam_is_the_unweighted_fit(data, mode):
-    """A scalar open beam and an array with the same count in every bin give equal bin weights and the same fit, bit
-    for bit.  Without open_beam the weights are also equal, but the counts that set the start are estimated."""
-    from mbirtorch.hsnt.denoise import _bin_weights
-    T, _ = data
-    kw = dict(mode=mode, verbose=0)
-    assert _bin_weights(None, K) is None and _bin_weights(50.0, K) is None and _bin_weights(np.full(K, 50.0), K) is None
-    scalar = hsnt.dehydrate(T, "transmission", R, open_beam=50.0, **kw)
-    out = hsnt.dehydrate(T, "transmission", R, open_beam=np.full(K, 50.0), **kw)
-    assert np.array_equal(out[0], scalar[0]) and np.array_equal(out[1], scalar[1])
-
-
-@pytest.mark.parametrize("mode", ["full", "stream"])
 def test_a_per_bin_open_beam_fits_the_counts_better(data, mode):
     """With the open beam of each bin, the fit changes, and it has a lower Poisson negative log-likelihood than the
     unweighted fit."""
@@ -102,6 +89,7 @@ def test_given_spectra_with_a_per_bin_open_beam(data, mode):
 def test_a_bad_open_beam_is_refused(data):
     T, _ = data
     for bad, match in ((np.full(K - 1, 50.0), "spectral bins on its last axis"), (np.full((3, K - 1), 50.0), "shape"),
+                       ([50.0] * (K - 1), "spectral bins on its last axis"),
                        (np.r_[OPEN_BEAM[:-1], 0.0], "positive"), (np.r_[OPEN_BEAM[:-1], np.nan], "finite"),
                        (-1.0, "positive")):
         with pytest.raises(ValueError, match=match):

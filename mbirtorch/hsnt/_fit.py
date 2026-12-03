@@ -91,82 +91,6 @@ def _check_host_memory(n_bytes, what):
         warnings.warn(f"{what} needs {n_bytes / 2**30:.1f} GiB of the {avail / 2**30:.1f} GiB of host memory available")
 
 
-def _pooled(T, spatial_shape, block):
-    """This function returns T averaged over square blocks of block x block pixels in each view,
-    with one row per block, in the order of ``rank._pool_pixels``.  A numpy array gives a float32
-    numpy array.  A tensor is averaged on its own device, one view at a time, and gives a tensor
-    on that device."""
-    from .rank import _pool_pixels
-    if not torch.is_tensor(T):
-        return np.asarray(_pool_pixels(np.asarray(T), spatial_shape, block), dtype=np.float32)
-    V, rows, cols = spatial_shape
-    r, c = rows // block * block, cols // block * block
-    X = T.detach().reshape(V, rows, cols, -1)
-    views = [X[v, :r, :c].reshape(r // block, block, c // block, block, -1).mean(dim=(1, 3)).reshape(-1, X.shape[-1])
-             for v in range(V)]
-    return torch.cat(views).float()
-
-
-def _subset_dose(chunks, rank, warmup, device, mode, sizes, weights):
-    """This function fits a random subset of the pixels and returns its spectra and the counts per
-    bin that its residual implies, 1 / mean((T - e^-X)^2 / e^-X)."""
-    from ._streaming import _subset_fit
-    from .rank import _loss_and_residual
-    T_sub, W_sub, H = _subset_fit(chunks, rank, warmup, device, mode, sizes=sizes, weights=weights)
-    resid = _loss_and_residual(T_sub, W_sub, H, weights)[1]
-    return H, 1.0 / max(resid, np.finfo(np.float64).tiny)
-
-
-def _averaged_start(chunks, T_pool, spatial_shape, rank, warmup, device, compile_mode, sizes, weights=None,
-                    pool_mask=None, dose=None, need_start=True):
-    """This function returns the starting spectra of a fit, and a dict that says how it found
-    them.  At low counts, the spectra are fitted to blocks of neighboring pixels whose averages
-    hold about ``rank._POOL_COUNTS`` counts per bin.  This start avoids local minima that a fit on
-    single pixels can reach.  At higher counts, the spectra are fitted to random single pixels, as
-    the streamed solver does by default.
-
-    ``T_pool`` holds the transmission of every pixel of ``spatial_shape`` (views, rows, cols), in
-    that order.  A tensor is pooled on its own device.  ``pool_mask`` is None or a boolean array
-    with one entry per pixel of ``T_pool``.  When it is given, only the blocks that lie wholly
-    inside it are fitted.  ``dose`` is the mean open-beam count per bin, or None.  When it is None,
-    the counts are estimated from a fit to random single pixels.  When ``need_start`` is False and
-    the counts need no averaging, the function returns None as the spectra, and the caller uses
-    its own start."""
-    from ._newton import _resolve_compile
-    from ._streaming import _START_MAX_STEPS, _START_REL_TOL, _subset_fit
-    from .factorization import _nnal_factorization
-    from .rank import _pool_block, _pool_pixels, _subsample
-    mode = _resolve_compile(compile_mode, chunks[0], device)
-    H = None
-    if dose is None:
-        H, dose_eff = _subset_dose(chunks, rank, warmup, device, mode, sizes, weights)
-    else:
-        dose_eff = float(dose)
-    block = _pool_block(dose_eff, T_pool.shape[0], T_pool.shape[1], spatial_shape)
-    info = dict(effective_dose=dose_eff, block=block, dose_from="open_beam" if dose is not None else "residual")
-    single = dict(info, kind="subset", pixels=int(min(warmup, sum(sizes))))
-    def single_start(note=None):
-        """The fallback when no averaged block is used: the subset fit's spectra, or None."""
-        h = H if H is not None or not need_start else _subset_fit(chunks, rank, warmup, device, mode, sizes=sizes,
-                                                                    weights=weights)[2]
-        out = single if h is not None else dict(info, kind="default")
-        return h, out if note is None else dict(out, note=note)
-    if block <= 1:
-        return single_start()
-    pooled = _pooled(T_pool, spatial_shape, block)
-    if pool_mask is not None:
-        inside = _pool_pixels(np.asarray(pool_mask, dtype=np.float32).reshape(-1, 1), spatial_shape, block)[:, 0]
-        keep = inside == 1.0
-        pooled = pooled[torch.from_numpy(keep).to(pooled.device) if torch.is_tensor(pooled) else keep]
-        if pooled.shape[0] == 0:
-            return single_start("no block lies wholly inside the sample mask")
-    Tp = _subsample(pooled, warmup)
-    Tp = (Tp if torch.is_tensor(Tp) else torch.from_numpy(Tp)).to(device)
-    _, H, _ = _nnal_factorization(Tp, rank, max_steps=_START_MAX_STEPS, rel_tol=_START_REL_TOL, compile_mode=mode,
-                                  weights=weights)
-    return H, dict(info, kind="averaged", pixels=int(Tp.shape[0]))
-
-
 def _rows(T, start, stop):
     """This function returns the rows start to stop of T as a tensor.  T is a numpy array or a
     tensor, and the rows of a tensor stay on its device."""
@@ -264,20 +188,11 @@ def _fit_fixed_basis(T, H, device="cpu", mode="auto", chunk_pixels=None, max_ste
 
 
 def _fit(T, rank, device="cpu", mode="auto", chunk_pixels=None, max_steps=1000, rel_tol=1e-8, max_passes=5,
-         warmup_pixels=16384, compile_mode="auto", report=None, weights=None, spatial_shape=None, pool_T=None,
-         pool_mask=None, start="averaged", dose=None):
+         warmup_pixels=16384, compile_mode="auto", report=None, weights=None):
     """This function fits the transmission T at the given rank.  T is a float32 numpy array or
     tensor with shape (pixels, bins).  A tensor on the solve's device is used without a copy.
     The function returns (W, H, report).  W and H are the numpy factors,
     and ``report`` is a dict that describes what the fit did.
-
-    The argument ``spatial_shape`` is the shape (views, rows, cols) of the pixels, or None.  When
-    it is given, the fit takes its starting spectra from ``_averaged_start``.  When T holds only
-    the pixels inside a sample mask, ``pool_T`` holds every pixel of that shape and ``pool_mask``
-    marks the pixels of T.  The argument ``start`` is 'averaged' or 'subset'.  The value 'subset'
-    starts a streamed fit from spectra fitted to random single pixels at every count level, and a
-    full fit from its default start.  report['start'] says which start the fit used.  ``dose`` is
-    the mean open-beam count per bin, or None, and it sets the size of the averaged blocks.
 
     The function fills ``report`` in place.  As a result, the caller has the memory plan even
     when the solve fails.  The argument ``weights`` is None or a numpy array with one weight per
@@ -287,8 +202,6 @@ def _fit(T, rank, device="cpu", mode="auto", chunk_pixels=None, max_steps=1000, 
     from ._loss import _weights_tensor
     from ._streaming import _stream_factorization
     from .factorization import _nnal_factorization
-    if start not in ("averaged", "subset"):
-        raise ValueError(f"start must be 'averaged' or 'subset', got {start!r}")
     P, K = T.shape
     mode, chunk, warmup, note = _plan(P, K, device, "mle", mode, chunk_pixels, compile_mode, warmup_pixels)
     rep = {} if report is None else report
@@ -302,33 +215,16 @@ def _fit(T, rank, device="cpu", mode="auto", chunk_pixels=None, max_steps=1000, 
     wd = _weights_tensor(weights, device)
     if mode == "full":
         Td = _rows(T, 0, P).to(device)
-        H0 = None
-        if spatial_shape is not None and start == "averaged":   # The pixels are pooled on the device.
-            H0, rep["start"] = _averaged_start([Td], Td if pool_T is None else pool_T, spatial_shape, rank,
-                                               warmup_pixels, device, compile_mode, [P], weights=wd, pool_mask=pool_mask,
-                                               dose=dose, need_start=False)
-        else:
-            rep["start"] = dict(kind="default")
         W, H, steps = _nnal_factorization(Td, rank, max_steps=max_steps, rel_tol=rel_tol, compile_mode=compile_mode,
-                                          weights=wd, H_init=H0)
+                                          weights=wd)
         rep["steps"] = int(steps)
     else:
         chunks = [_rows(T, i, i + chunk) for i in range(0, P, chunk)]
-        H0 = None
-        if spatial_shape is not None and start == "averaged":
-            H0, rep["start"] = _averaged_start(chunks, T if pool_T is None else pool_T, spatial_shape, rank, warmup,
-                                               device, "on" if compile_mode == "on" else "off",
-                                               [c.shape[0] for c in chunks], weights=wd, pool_mask=pool_mask,
-                                               dose=dose)
-            log.info("streamed start: %s (block %d, effective dose %.3g counts per bin)", rep["start"]["kind"],
-                     rep["start"]["block"], rep["start"]["effective_dose"])
-        else:
-            rep["start"] = dict(kind="subset")
         W_chunks, H, passes = _stream_factorization(chunks, rank, max_passes=max_passes, rel_tol=rel_tol,
                                                     warmup_pixels=warmup, device=device,
                                                     verbose=int(log.isEnabledFor(logging.DEBUG)), stats=stats,
                                                     compile_mode="on" if compile_mode == "on" else "off",
-                                                    chunk_sizes=[c.shape[0] for c in chunks], H_init=H0, weights=wd)
+                                                    chunk_sizes=[c.shape[0] for c in chunks], weights=wd)
         W = torch.cat(W_chunks)
         rep.update(passes=int(passes), loss_per_pass=stats.get("loss"), kkt_per_pass=stats.get("kkt"))
         Td = None

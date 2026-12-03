@@ -13,7 +13,7 @@ from ._device import _default_device
 from ._loss import _weights_tensor
 
 # Blocks of neighboring pixels are averaged until each bin holds about _POOL_COUNTS counts.  The
-# rank estimate and the start of a streamed fit both use these settings.  The blocks are never so
+# rank estimate uses these settings.  The blocks are never so
 # wide that fewer than _POOL_MIN_BLOCKS_PER_BIN blocks per bin remain, and never wider than the
 # smaller image side divided by _POOL_SIDE_DIVISOR.  _POOL_DOSE_FLOOR keeps the width finite when
 # the estimated counts are zero.
@@ -21,6 +21,8 @@ _POOL_COUNTS = 64.0
 _POOL_MIN_BLOCKS_PER_BIN = 0.5
 _POOL_SIDE_DIVISOR = 4
 _POOL_DOSE_FLOOR = 1e-9
+# The check that the data hold counts reads them in blocks of about _CHECK_ELEMENTS entries.
+_CHECK_ELEMENTS = 2**24
 
 
 def _pool_block(effective_dose, pixels, bins, spatial_shape):
@@ -90,27 +92,38 @@ def _lrt_rank(T, max_rank, label, verbose=0, weights=None):
 def _pool_pixels(T, spatial_shape, block):
     """This function averages the transmission over square blocks of detector pixels within
     each view.  Each block is block x block pixels.  The function first crops the rows and the
-    columns to multiples of the block size.
+    columns to multiples of the block size.  A numpy array and a tensor give the same averages,
+    and a tensor is averaged on its own device.
 
     Args:
-        T (numpy.ndarray): The transmission ratio, with shape (pixels, bins).  The pixels are in
-            (views, rows, cols) order.
+        T (numpy.ndarray or torch.Tensor): The transmission ratio, with shape (pixels, bins).
+            The pixels are in (views, rows, cols) order.
         spatial_shape (tuple): The shape (views, rows, cols).
         block (int): The block size in pixels along the rows and the columns.
 
     Returns:
-        numpy.ndarray: The pooled transmission, with shape
-            (views * (rows // block) * (cols // block), bins).
+        numpy.ndarray or torch.Tensor: The pooled float32 transmission, with shape
+            (views * (rows // block) * (cols // block), bins).  A tensor input gives a tensor on
+            its device.
     """
     V, rows, cols = spatial_shape
     r, c = rows // block * block, cols // block * block
-    X = np.asarray(T).reshape(V, rows, cols, -1)
-    out = np.empty((V, r // block, c // block, X.shape[-1]), dtype=X.dtype)
+    on_device = torch.is_tensor(T)
+    X = T.detach().reshape(V, rows, cols, -1) if on_device else np.asarray(T).reshape(V, rows, cols, -1)
+    size = (V, r // block, c // block, X.shape[-1])
+    out = torch.empty(size, dtype=torch.float32, device=X.device) if on_device else np.empty(size, dtype=np.float32)
     for v in range(V):                                  # This loop never copies the whole array.
         for i in range(r // block):
-            band = X[v, i * block:(i + 1) * block, :c]
-            out[v, i] = band.reshape(block, c // block, block, -1).mean(axis=(0, 2))
+            band = X[v, i * block:(i + 1) * block, :c].reshape(block, c // block, block, -1)
+            # Both paths sum in float64, so that they round to the same float32 averages.
+            out[v, i] = (band.mean(dim=(0, 2), dtype=torch.float64) if on_device
+                         else band.mean(axis=(0, 2), dtype=np.float64))
     return out.reshape(-1, out.shape[-1])
+
+
+def _on_device(T, device):
+    """This function returns the numpy array or tensor T as a tensor on ``device``."""
+    return (T if torch.is_tensor(T) else torch.from_numpy(T)).to(device)
 
 
 def _subsample_rows(total, n):
@@ -169,12 +182,12 @@ def _estimate_rank(T, spatial_shape=None, device=None, max_rank=6, subsample=163
     ``_fit._fit``."""
     device = _default_device(device)
     wd = _weights_tensor(weights, device)
-    T_np = T.detach().cpu().numpy() if torch.is_tensor(T) else np.asarray(T)
-    pixels, K = T_np.shape
-    rows_per = max(1, 2**24 // max(K, 1))
-    if not any(bool((T_np[i:i + rows_per] > 0).any()) for i in range(0, pixels, rows_per)):
+    T = T.detach() if torch.is_tensor(T) else np.asarray(T)
+    pixels, K = T.shape
+    rows_per = max(1, _CHECK_ELEMENTS // max(K, 1))
+    if not any(bool((T[i:i + rows_per] > 0).any()) for i in range(0, pixels, rows_per)):
         raise ValueError("the data hold no counts: the transmission is zero everywhere")
-    Tt = torch.from_numpy(_subsample(T_np, subsample)).to(device)
+    Tt = _on_device(_subsample(T, subsample), device)
     rank_full, d_full = _lrt_rank(Tt, max_rank, "full resolution", verbose, wd)
     block = 0
     if spatial_shape is not None and pool:
@@ -195,7 +208,7 @@ def _estimate_rank(T, spatial_shape=None, device=None, max_rank=6, subsample=163
                       "test can miss components. Pass the data with its image axes, (views, rows, cols, bins) or "
                       "(rows, cols, bins), or give the number of components")
     if block > 1:
-        Tp = torch.from_numpy(_subsample(_pool_pixels(T_np, spatial_shape, block), subsample)).to(device)
+        Tp = _on_device(_subsample(_pool_pixels(T, spatial_shape, block), subsample), device)
         rank_pool, d_pool = _lrt_rank(Tp, max_rank, f"pooled {block}x{block}", verbose, wd)
         detail.update(pooled=d_pool, rank_pooled=rank_pool)
         rank = max(rank_full, rank_pool)

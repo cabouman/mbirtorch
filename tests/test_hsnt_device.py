@@ -13,6 +13,7 @@ from test_hsnt_solvers import _sphere_problem
 N = 32
 RANK = 3
 ROUNDING_RTOL = 1e-4                                    # a GPU solve or a different exp rounds differently
+LOW_DOSE = 3.0                                          # counts per bin low enough for the rank estimate to average pixels
 
 
 @pytest.fixture(scope="module")
@@ -54,10 +55,6 @@ def test_a_tensor_and_an_array_give_the_same_fit_for_a_given_basis(spheres):
                  _dehydrate(torch.from_numpy(spheres), "transmission", spectra=H))
 
 
-def test_a_tensor_and_an_array_give_the_same_rank(spheres):
-    _assert_same(_dehydrate(spheres, "transmission"), _dehydrate(torch.from_numpy(spheres), "transmission"))
-
-
 def test_a_tensor_is_cleaned_like_an_array_and_left_unchanged(spheres):
     dirty = spheres.copy()
     dirty[0, 0, :3] = (np.nan, np.inf, -0.5)
@@ -81,12 +78,34 @@ def test_a_tensor_and_an_array_give_the_same_fit_with_an_open_beam(spheres):
                  _dehydrate(torch.from_numpy(spheres), "transmission", RANK, open_beam=open_beam))
 
 
-def test_a_tensor_is_not_copied_to_the_host(spheres, monkeypatch):
+@pytest.mark.parametrize("rank", [RANK, None], ids=["rank_given", "rank_estimated"])
+def test_a_tensor_is_not_copied_to_the_host(spheres, monkeypatch, rank):
+    """No tensor as large as the data is moved to the host or turned into a numpy array, also in the rank
+    estimate."""
     def no_tensor(array):
         assert not torch.is_tensor(array), "dehydrate copied the tensor data to the host"
         return np.asarray(array)
+
+    def small_only(method):
+        def checked(self, *args, **kwargs):
+            assert self.numel() < spheres.size, "dehydrate copied the tensor data to the host"
+            return method(self, *args, **kwargs)
+        return checked
     monkeypatch.setattr(denoise, "_to_host", no_tensor)
-    _dehydrate(torch.from_numpy(spheres), "transmission", RANK)
+    monkeypatch.setattr(torch.Tensor, "cpu", small_only(torch.Tensor.cpu))
+    monkeypatch.setattr(torch.Tensor, "numpy", small_only(torch.Tensor.numpy))
+    _dehydrate(torch.from_numpy(spheres), "transmission", rank)
+
+
+@pytest.mark.parametrize("kwargs", [dict(), dict(mode="stream")], ids=["full", "stream"])
+def test_a_tensor_and_an_array_give_the_same_fit_at_low_counts(kwargs):
+    """At 3 counts per bin the rank estimate averages blocks of pixels.  A tensor is averaged on its device, and it
+    gives the same rank and the same fit as a numpy array."""
+    from mbirtorch.hsnt.rank import _pool_pixels
+    T = _sphere_problem("cpu", n=N, dose=LOW_DOSE).numpy().reshape(N, N, -1)
+    flat, shape = T.reshape(N * N, -1), (1, N, N)
+    np.testing.assert_array_equal(_pool_pixels(torch.from_numpy(flat), shape, 4).numpy(), _pool_pixels(flat, shape, 4))
+    _assert_same(_dehydrate(T, "transmission", **kwargs), _dehydrate(torch.from_numpy(T), "transmission", **kwargs))
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
