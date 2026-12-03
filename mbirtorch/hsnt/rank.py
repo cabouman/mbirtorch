@@ -13,7 +13,7 @@ from ._device import _default_device
 from ._loss import _weights_tensor
 
 # Blocks of neighboring pixels are averaged until each bin holds about _POOL_COUNTS counts.  The
-# rank estimate uses these settings.  The blocks are never so
+# rank estimate and the averaged start of a fit both use these settings.  The blocks are never so
 # wide that fewer than _POOL_MIN_BLOCKS_PER_BIN blocks per bin remain, and never wider than the
 # smaller image side divided by _POOL_SIDE_DIVISOR.  _POOL_DOSE_FLOOR keeps the width finite when
 # the estimated counts are zero.
@@ -69,7 +69,8 @@ def _lrt_rank(T, max_rank, label, verbose=0, weights=None):
         loss, res = _loss_and_residual(T, W, H, weights)
         losses.append(loss)
         resid.append(res)
-    dose_eff = 1.0 / max(resid[-1], np.finfo(np.float64).tiny)
+    dose_per_rank = [1.0 / max(r, np.finfo(np.float64).tiny) for r in resid]
+    dose_eff = dose_per_rank[-1]
     gains = [dose_eff * (losses[i - 1] - losses[i]) for i in range(1, len(losses))]     # gains[i - 1] is for component i + 1.
     edge = 0.5 * (math.sqrt(P) + math.sqrt(K)) ** 2          # This is the gain of a component fitted to noise alone.
     quiet = [g for g in gains[-3:] if g < 2.0 * edge]
@@ -85,7 +86,8 @@ def _lrt_rank(T, max_rank, label, verbose=0, weights=None):
         table = ", ".join(f"{r}: {g:,.0f}" for r, g in zip(range(2, max_rank + 1), gains))
         print(f"rank search ({label}, {P:,} pixels x {K} bins): effective dose {dose_eff:.3g}; log-likelihood gain of "
               f"component {table}; noise floor {floor:.0f}, threshold {threshold:.0f} -> rank {rank}")
-    return rank, dict(pixels=P, losses=losses, gains=gains, effective_dose=dose_eff, noise_floor=floor,
+    return rank, dict(pixels=P, losses=losses, gains=gains, effective_dose=dose_eff,
+                      effective_dose_per_rank=dose_per_rank, noise_floor=floor,
                       threshold=threshold, noise_tail=bool(quiet) or max_rank == 1)
 
 

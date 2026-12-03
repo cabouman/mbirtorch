@@ -46,6 +46,10 @@ A few more facts about ``dehydrate``:
   open beam count.  The fit then maximizes the likelihood of the counts.  Pass it when the open beam counts
   differ between bins.  It may hold one count per bin, or it may be an open beam scan with the bins on the last
   axis, which is averaged over its pixels to one count per bin.
+* Given ``averaged_start=True``, a fit of image data at low counts starts from the averaged start.  This start
+  is the spectra fitted to averages over square blocks of neighboring pixels, each holding about 64 counts per
+  bin.  It can keep a fit at low counts out of a poor local minimum.  Above about 64 counts per pixel and bin,
+  it changes nothing.
 
 .. autofunction:: dehydrate
 .. autofunction:: rehydrate

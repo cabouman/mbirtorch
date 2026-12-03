@@ -103,7 +103,7 @@ def _to_transmission(data, dataset_type):
 def dehydrate(data, dataset_input_type="transmission", num_materials=None, *, spectra=None,
               max_steps=1000, rel_tol=1e-8, max_num_est_materials=6, device=None,
               mode="auto", max_passes=5, sample_mask=None, open_beam=None,
-              verbose=1, **kwargs):
+              averaged_start=False, verbose=1, **kwargs):
     """This function dehydrates hyperspectral data.  It computes a non-negative factorization
     of the data in the attenuation domain.  The spectral axis of the data is always the last axis.
 
@@ -155,6 +155,13 @@ def dehydrate(data, dataset_input_type="transmission", num_materials=None, *, sp
             changes only these weights.  Only the ratios between bins matter, so a scalar, or
             the same count in every bin, gives the fit without open_beam.  Defaults to None,
             which gives every bin the same weight.
+        averaged_start (bool, optional): If True, a fit of data with image axes, (views, rows,
+            cols, bins) or (rows, cols, bins), starts from the averaged start at low counts.
+            The averaged start is the spectra fitted to averages over square blocks of
+            neighboring pixels, each holding about 64 counts per bin.  The counts are estimated
+            from the data.  The averaged start can keep a fit at low counts out of a poor local
+            minimum.  Above about 64 counts per pixel and bin, the blocks are single pixels, and
+            the fit is the same as with False.  Defaults to False.
         verbose (int, optional): 0 prints nothing.  1 prints a summary.  2 also prints the
             search for ``num_materials``.  Defaults to 1.
 
@@ -196,12 +203,20 @@ def dehydrate(data, dataset_input_type="transmission", num_materials=None, *, sp
             print("   -Pixels: ", pixels, f"; maps for the given basis ({rep['chunks']} chunk(s))")
     else:
         note = f"rank {num_materials} given"
+        effective_dose = None
         if num_materials is None:
-            num_materials, note, _ = _estimate_rank(T_all, spatial_shape=_spatial_shape(lead), device=device,
-                                                    max_rank=max_num_est_materials,
-                                                    verbose=max(0, verbose - 1), weights=weights)
+            num_materials, note, detail = _estimate_rank(T_all, spatial_shape=_spatial_shape(lead), device=device,
+                                                         max_rank=max_num_est_materials,
+                                                         verbose=max(0, verbose - 1), weights=weights)
+            effective_dose = detail["full"]["effective_dose_per_rank"][num_materials - 1]
+        if averaged_start and _spatial_shape(lead) is None:
+            warnings.warn("averaged_start has no effect: the data have no image axes, so no neighboring pixels can be "
+                          "averaged. The fit is the same as with averaged_start=False. Pass the data with its image "
+                          "axes, (views, rows, cols, bins) or (rows, cols, bins), to use it")
         W, H, rep = _fit(T, int(num_materials), device=device, mode=mode, max_steps=max_steps, rel_tol=rel_tol,
-                         max_passes=int(max_passes), weights=weights)
+                         max_passes=int(max_passes), weights=weights, averaged_start=bool(averaged_start),
+                         spatial_shape=_spatial_shape(lead), pool_T=None if mask is None else T_all, pool_mask=mask,
+                         effective_dose=effective_dose)
         if verbose >= 1:
             solve = f"{rep['steps']} steps" if "steps" in rep else f"streamed, {rep['passes']} polish passes"
             print("dehydrate(): ")
