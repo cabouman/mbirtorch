@@ -46,16 +46,24 @@ def _clean_transmission_tensor(T):
     device.  It leaves T unchanged, and it copies T only when an entry needs cleaning.  It returns
     (T, info)."""
     import torch
+    from ._loss import _CHUNK_ELEMENTS
     info = {}
-    bad = ~torch.isfinite(T)
-    if bool(bad.any()):
-        info["nonfinite_frac"] = int(bad.sum()) / bad.numel()
-        T = torch.where(bad, torch.zeros_like(T), T)
-    negative = T < 0
-    if bool(negative.any()):
-        info["negative_frac"] = int(negative.sum()) / negative.numel()
-        T = T.clamp_min(0.0)
-    return T, info
+    n_bad = n_negative = 0
+    rows = max(1, _CHUNK_ELEMENTS // max(T.shape[-1], 1))
+    for i in range(0, T.shape[0], rows):            # The counts are made in blocks of rows to limit memory.
+        finite = torch.isfinite(T[i:i + rows])
+        n_bad += finite.numel() - int(torch.count_nonzero(finite))
+        n_negative += int(torch.count_nonzero(finite & (T[i:i + rows] < 0)))
+    if not (n_bad or n_negative):
+        return T, info
+    out = T.clone()                                 # This is the only copy, and it is cleaned in place.
+    if n_bad:
+        info["nonfinite_frac"] = n_bad / T.numel()
+        out.nan_to_num_(nan=0.0, posinf=0.0, neginf=0.0)
+    if n_negative:
+        info["negative_frac"] = n_negative / T.numel()
+        out.clamp_min_(0.0)
+    return out, info
 
 
 def _warn_cleaning(info):
@@ -76,8 +84,9 @@ def _to_transmission(data, dataset_type):
     import torch
     if dataset_type not in ("attenuation", "transmission"):
         raise ValueError("'dataset_type' must be either 'attenuation' or 'transmission'.")
+    from ._device import _off_mps
     on_device = torch.is_tensor(data)
-    a = data.detach() if on_device else _to_host(data)
+    a = _off_mps(data.detach()) if on_device else _to_host(data)
     if a.ndim < 2:
         raise ValueError(f"data must have at least one leading axis and a spectral last axis; got shape {tuple(a.shape)}")
     shape = tuple(a.shape)
@@ -238,9 +247,16 @@ def _open_beam_per_bin(open_beam, bins):
     import torch
     shape = tuple(open_beam.shape) if torch.is_tensor(open_beam) else np.shape(open_beam)
     if torch.is_tensor(open_beam):
-        t = open_beam.detach()
-        if t.ndim > 1:
-            t = t.reshape(-1, t.shape[-1]).mean(dim=0, dtype=torch.float64)
+        from ._device import _off_mps
+        from ._loss import _CHUNK_ELEMENTS
+        t = _off_mps(open_beam.detach())
+        if t.ndim > 1:                   # The sum runs over blocks of rows, so no float64 copy of the scan is made.
+            t = t.reshape(-1, t.shape[-1])
+            rows = max(1, _CHUNK_ELEMENTS // t.shape[1])
+            total = torch.zeros(t.shape[1], dtype=torch.float64, device=t.device)
+            for i in range(0, t.shape[0], rows):
+                total += t[i:i + rows].sum(dim=0, dtype=torch.float64)
+            t = total / t.shape[0]
         d = t.cpu().numpy().astype(np.float64)
     else:
         d = _to_host(open_beam)

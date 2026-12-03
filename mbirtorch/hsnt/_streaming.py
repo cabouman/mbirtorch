@@ -156,7 +156,8 @@ def _stream_factorization(chunks, num_materials, max_passes=5, rel_tol=1e-6, war
                 grad += g_c
                 flat += f_c
                 base += b_c
-                scale += (W.T @ Tc).to(torch.float64)
+                # The gradient weights each bin, so its scale is weighted the same way.
+                scale += (W.T @ (Tc if weights is None else Tc * weights)).to(torch.float64)
                 w_peak = torch.maximum(w_peak, W.amax(0))
                 del Tc, W
             loss = base.sum(dtype=torch.float64)
