@@ -15,6 +15,7 @@ from mbirtorch.hsnt.rank import _estimate_rank
 N, K, R = 24, 60, 2
 OPEN_BEAM = np.geomspace(2.0, 200.0, K)                  # The open beam count of each bin.
 STREAM_CHUNK = 200                                       # Pixels per chunk in the streamed tests, so there are several.
+KKT_WARMUP = 50                                          # A small warm-up, so the first pass starts far from the fit.
 
 
 @pytest.fixture(autouse=True, scope="module")
@@ -67,12 +68,31 @@ def test_the_streamed_fit_in_several_chunks_uses_the_weights(data):
     assert rep["chunk_pixels"] == STREAM_CHUNK and _nll(T, W1, H1) < _nll(T, W0, H0)
 
 
+def test_the_reported_kkt_residual_does_not_depend_on_the_scale_of_the_weights(data):
+    """The streamed fit reports its KKT residual relative to a scale weighted as the gradient is.  Weights four times
+    larger then report about the same residual at the first pass, which starts far from the fit."""
+    from mbirtorch.hsnt._streaming import _stream_factorization
+    T, _ = data
+    w = torch.from_numpy(OPEN_BEAM / OPEN_BEAM.mean()).float()[None]
+    chunks = list(torch.from_numpy(T.reshape(-1, K)).split(STREAM_CHUNK))
+    kkt = []
+    for scale in (1.0, 4.0):
+        stats = {}
+        _stream_factorization(chunks, R, max_passes=0, rel_tol=0, warmup_pixels=KKT_WARMUP, device="cpu", stats=stats,
+                              weights=scale * w)
+        kkt.append(np.array(stats["kkt"]))
+    np.testing.assert_allclose(kkt[1], kkt[0], rtol=1e-2)
+
+
 def test_the_rank_estimate_uses_the_open_beam(data):
     """The rank estimate weights the bins as the fit does.  Its effective dose is then near the mean open beam, and it
     finds the two materials."""
     T, _ = data
     rank, _, detail = _estimate_rank(T.reshape(-1, K), (1, N, N), "cpu", 4, weights=OPEN_BEAM / OPEN_BEAM.mean())
     assert rank == R and detail["full"]["effective_dose"] == pytest.approx(OPEN_BEAM.mean(), rel=0.2)
+    from mbirtorch.hsnt.rank import estimate_rank
+    public = estimate_rank(T, "transmission", 4, device="cpu", open_beam=OPEN_BEAM)
+    assert public[0] == rank and public[2]["gains"] == detail["gains"]
     assert hsnt.dehydrate(T, "transmission", open_beam=OPEN_BEAM, max_num_est_materials=4,
                           verbose=0)[1].shape == (R, K)
 
@@ -114,3 +134,13 @@ def test_a_full_open_beam_scan_is_averaged_to_one_count_per_bin(data):
         np.testing.assert_array_equal(a, b)
     with pytest.raises(ValueError, match="positive"):
         hsnt.dehydrate(T, "transmission", R, open_beam=np.zeros((N, N, K)), verbose=0)
+
+
+def test_a_tensor_scan_is_averaged_in_blocks_of_rows(data, monkeypatch):
+    """A tensor scan larger than one block of rows is summed block by block, to the same per-bin mean."""
+    import mbirtorch.hsnt._loss as loss
+    from mbirtorch.hsnt.denoise import _open_beam_per_bin
+    scan = np.random.default_rng(2).poisson(OPEN_BEAM, (3, N, N, K)).astype(np.float32)
+    monkeypatch.setattr(loss, "_CHUNK_ELEMENTS", 7 * K)
+    np.testing.assert_allclose(_open_beam_per_bin(torch.from_numpy(scan), K),
+                               scan.reshape(-1, K).mean(axis=0, dtype=np.float64), rtol=1e-12)

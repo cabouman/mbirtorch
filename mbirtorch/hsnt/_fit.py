@@ -45,12 +45,16 @@ def _device_memory(device):
     return free, free, "cpu", ""
 
 
-def _plan(P, K, device, spectra="mle", mode="auto", chunk_pixels=None, compile_mode="auto", warmup_pixels=16384):
+def _plan(P, K, device, spectra="mle", mode="auto", chunk_pixels=None, compile_mode="auto", warmup_pixels=16384,
+          resident_bytes=0):
     """This function chooses a full solve or a streamed solve from the available device memory.
     It returns the tuple (mode, chunk_pixels, warmup_pixels, note).  For a full solve, the two
-    pixel counts are None."""
+    pixel counts are None.  ``resident_bytes`` is the size of the data when they are already a
+    tensor on the device.  The memory they hold is not free, but the estimates below count it
+    as part of the solve, so it is added to the available memory."""
     from ._newton import _resolve_compile
     budget, total, name, remark = _device_memory(device)
+    budget += resident_bytes
     compiled = _resolve_compile(compile_mode, torch.empty(P, K, device="meta"), device) == "on"
     if compiled and torch.device(device).type == "cuda":     # Without a working Triton, 'on' runs eager.
         from ..kernel_availability import triton_available
@@ -89,6 +93,17 @@ def _check_host_memory(n_bytes, what):
                           "available")
     if n_bytes > 0.5 * avail:
         warnings.warn(f"{what} needs {n_bytes / 2**30:.1f} GiB of the {avail / 2**30:.1f} GiB of host memory available")
+
+
+def _resident_bytes(T, device):
+    """This function returns the size in bytes of T when T is a tensor on ``device``, and 0
+    otherwise."""
+    if not torch.is_tensor(T):
+        return 0
+    want = torch.device(device)
+    if want.type == "cuda" and want.index is None:
+        want = torch.device("cuda", torch.cuda.current_device())
+    return T.numel() * T.element_size() if T.device == want else 0
 
 
 def _rows(T, start, stop):
@@ -158,7 +173,8 @@ def _fit_fixed_basis(T, H, device="cpu", mode="auto", chunk_pixels=None, max_ste
     P, K = T.shape
     Hd = torch.as_tensor(np.ascontiguousarray(H, dtype=np.float32), device=device)
     wd = _weights_tensor(weights, device)
-    mode, chunk, _, note = _plan(P, K, device, "basis", mode, chunk_pixels, compile_mode)
+    mode, chunk, _, note = _plan(P, K, device, "basis", mode, chunk_pixels, compile_mode,
+                                 resident_bytes=_resident_bytes(T, device))
     chunk = P if mode == "full" else chunk
     rep = {} if report is None else report
     rep.update(mode=mode, memory_plan=note, spectra="given basis", chunks=-(-P // chunk))
@@ -203,7 +219,8 @@ def _fit(T, rank, device="cpu", mode="auto", chunk_pixels=None, max_steps=1000, 
     from ._streaming import _stream_factorization
     from .factorization import _nnal_factorization
     P, K = T.shape
-    mode, chunk, warmup, note = _plan(P, K, device, "mle", mode, chunk_pixels, compile_mode, warmup_pixels)
+    mode, chunk, warmup, note = _plan(P, K, device, "mle", mode, chunk_pixels, compile_mode, warmup_pixels,
+                                      resident_bytes=_resident_bytes(T, device))
     rep = {} if report is None else report
     rep.update(mode=mode, memory_plan=note)
     if mode == "stream":

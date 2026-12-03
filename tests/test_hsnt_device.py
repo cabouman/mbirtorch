@@ -63,6 +63,60 @@ def test_a_tensor_is_cleaned_like_an_array_and_left_unchanged(spheres):
     np.testing.assert_array_equal(tensor.numpy(), dirty)
 
 
+def test_a_tensor_is_cleaned_with_one_copy():
+    """The tensor cleaning gives the numpy cleaning's values and fractions, and it leaves clean data uncopied."""
+    rng = np.random.default_rng(3)
+    T = rng.uniform(-0.2, 1.0, (50, 40)).astype(np.float32)
+    T.flat[rng.choice(T.size, 30, replace=False)] = np.random.default_rng(4).choice([np.nan, np.inf, -np.inf], 30)
+    ref = T.copy()
+    info_ref = denoise._clean_transmission(ref)
+    tensor = torch.from_numpy(T.copy())
+    out, info = denoise._clean_transmission_tensor(tensor)
+    np.testing.assert_array_equal(out.numpy(), ref)
+    np.testing.assert_array_equal(tensor.numpy(), T)
+    assert info == pytest.approx(info_ref)
+    clean = torch.rand(10, 4)
+    assert denoise._clean_transmission_tensor(clean)[0] is clean
+
+
+class _MpsStandIn:
+    """A stand-in for a tensor on an MPS device, which this machine may not have."""
+    device = torch.device("mps")
+
+    def cpu(self):
+        return "moved to the host"
+
+
+def test_a_tensor_on_mps_is_moved_to_the_host(spheres, monkeypatch):
+    """MPS has no float64, so a tensor on MPS is moved to host memory: the data and an open beam scan."""
+    import mbirtorch.hsnt._device as device
+    assert device._off_mps(_MpsStandIn()) == "moved to the host"
+    cpu_tensor = torch.zeros(3)
+    assert device._off_mps(cpu_tensor) is cpu_tensor
+    seen = []
+
+    def record(t):
+        seen.append(tuple(t.shape))
+        return t
+    monkeypatch.setattr(device, "_off_mps", record)
+    scan = torch.ones(2, N, N, spheres.shape[-1])
+    _dehydrate(torch.from_numpy(spheres), "transmission", RANK, open_beam=scan, max_steps=5)
+    assert seen == [spheres.shape, tuple(scan.shape)]
+
+
+def test_a_data_tensor_on_the_device_is_counted_once_in_the_memory_plan(monkeypatch):
+    """The memory that a data tensor on the solve's device holds counts as available to the solve."""
+    import mbirtorch.hsnt._fit as fit
+    P, K = 4096, 100
+    T = torch.ones(P, K)
+    assert fit._resident_bytes(T, "cpu") == T.numel() * 4 and fit._resident_bytes(T.numpy(), "cpu") == 0
+    need = P * K * fit._BYTES_PER_ENTRY["eager"]["mle"] + fit._FIXED_BYTES
+    budget = int(need / fit._FULL_SHARE) - T.numel() * 4          # the data take this much of the free memory
+    monkeypatch.setattr(fit, "_device_memory", lambda device: (budget, budget, "cpu", ""))
+    assert fit._plan(P, K, "cpu", compile_mode="off")[0] == "stream"
+    assert fit._plan(P, K, "cpu", compile_mode="off", resident_bytes=fit._resident_bytes(T, "cpu"))[0] == "full"
+
+
 def test_attenuation_from_a_tensor_matches_an_array(spheres):
     """numpy and torch may round exp differently in the last bit, so the fits agree to rounding."""
     with np.errstate(divide="ignore"):                  # zero counts give an infinite attenuation
