@@ -26,8 +26,8 @@ counts divided by the open beam.  A zero count is simply a zero transmission:
 
 .. code-block:: python
 
-   transmission = counts / open_beam                       # normalize by the detector calibration
-   maps, spectra = hsnt.dehydrate(transmission, dataset_input_type='transmission')
+   transmission = counts / open_beam                       # divide by the open beam counts
+   maps, spectra = hsnt.dehydrate(transmission, dataset_input_type='transmission', open_beam=open_beam)
    denoised = hsnt.rehydrate([maps, spectra], dataset_output_type='transmission')
 
 The output ``[maps, spectra]`` takes far less memory than the data.  The data hold one value per pixel and
@@ -42,6 +42,14 @@ A few more facts about ``dehydrate``:
 * Given ``spectra``, only the maps are fitted.  This is how a large scan is dehydrated piece by piece,
   against spectra fitted on part of it.
 * Given a ``sample_mask``, only the pixels inside the mask are fitted.  The maps are zero outside it.
+* Given ``open_beam``, the open beam counts per pixel and bin, the loss of each bin is weighted by the bin's
+  open beam count.  The fit then maximizes the likelihood of the counts.  Pass it when the open beam counts
+  differ between bins.  It may hold one count per bin, or it may be an open beam scan with the bins on the last
+  axis, which is averaged over its pixels to one count per bin.
+* Given ``averaged_start=True``, a fit of image data at low counts starts from the averaged start.  This start
+  is the spectra fitted to averages over square blocks of neighboring pixels, each holding about 64 counts per
+  bin.  It can keep a fit at low counts out of a poor local minimum.  Above about 64 counts per pixel and bin,
+  it changes nothing.
 
 .. autofunction:: dehydrate
 .. autofunction:: rehydrate

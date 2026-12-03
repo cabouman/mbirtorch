@@ -205,3 +205,127 @@ def test_streaming_matches_the_full_solve(dev):
     W_chunks, H, passes = _stream_factorization(tiles, 3, max_passes=3, rel_tol=1e-8, warmup_pixels=1024, device=dev)
     W = torch.cat([w.to(dev) for w in W_chunks])
     assert passes >= 1 and W.min() >= 0 and _loss(W, H, T) <= 1.01 * _loss(Wm, Hm, T)
+
+
+LOW_DOSE, HIGH_DOSE = 3.0, 300.0                         # counts per bin with and without averaged blocks
+START_KW = dict(device="cpu", chunk_pixels=2048, max_passes=20, warmup_pixels=1024, compile_mode="off")
+
+
+def _block_problem(dose, seed=0, views=2, side=64, K=200):
+    """This function returns two views of rectangular blocks of three materials on air, as a numpy transmission T and
+    its image shape (views, rows, cols).  Neighboring pixels share their materials, as in a radiograph."""
+    rng = np.random.default_rng(seed)
+    lam = np.linspace(1.5, 4.5, K)
+    H = np.stack([0.3 + 0.08 * lam + 0.25 * (lam > e) * np.exp(-(lam - e)) for e in (2.0, 2.9, 3.6)])
+    D = np.zeros((views, side, side, 3))
+    for v in range(views):
+        for i in range(3):
+            cy, cx = rng.integers(side // 5, 4 * side // 5, 2)
+            h, w = rng.integers(side // 6, side // 3, 2)
+            D[v, max(0, cy - h // 2):cy + h // 2, max(0, cx - w // 2):cx + w // 2, i] = rng.uniform(0.6, 1.4)
+    T = (rng.poisson(dose * np.exp(-D.reshape(-1, 3) @ H)) / dose).astype(np.float32)
+    return T, (views, side, side)
+
+
+def test_a_streamed_fit_at_low_counts_starts_from_averaged_blocks():
+    """At 3 counts per bin a streamed fit with the averaged start starts from spectra fitted to averaged blocks of
+    neighboring pixels, and it ends at a lower loss here than without the averaged start."""
+    from mbirtorch.hsnt._fit import _fit
+    T, shape = _block_problem(LOW_DOSE)
+    _, _, avg = _fit(T, 3, mode="stream", averaged_start=True, spatial_shape=shape, **START_KW)
+    _, _, sub = _fit(T, 3, mode="stream", spatial_shape=shape, **START_KW)
+    assert avg["start"]["kind"] == "averaged" and avg["start"]["block"] > 1
+    assert avg["loss_mle"] < sub["loss_mle"]
+
+
+@pytest.mark.parametrize("mode", ["full", "stream"])
+@pytest.mark.parametrize("given_dose", [False, True], ids=["dose_from_residual", "dose_from_rank_estimate"])
+def test_the_averaged_start_changes_nothing_at_high_counts(mode, given_dose):
+    """At 300 counts per bin the blocks are single pixels, so a fit with the averaged start is the fit without it, bit
+    for bit: a full fit keeps its default start, and a streamed fit its start on random single pixels."""
+    from mbirtorch.hsnt._fit import _fit
+    T, shape = _block_problem(HIGH_DOSE)
+    W, H, rep = _fit(T, 3, mode=mode, averaged_start=True, spatial_shape=shape,
+                     effective_dose=HIGH_DOSE if given_dose else None, **START_KW)
+    W1, H1, _ = _fit(T, 3, mode=mode, spatial_shape=shape, **START_KW)
+    assert rep["start"]["block"] == 1 and rep["start"]["kind"] == ("default" if mode == "full" else "subset")
+    assert np.array_equal(H, H1) and np.array_equal(W, W1)
+
+
+def test_the_averaged_start_pools_only_inside_the_sample_mask_and_a_tensor_on_its_device():
+    """With a sample mask, the averaged start fits only the blocks that lie wholly inside the mask.  A tensor gives the
+    same start as a numpy array."""
+    from mbirtorch.hsnt._fit import _averaged_start
+    from mbirtorch.hsnt.rank import _pool_pixels
+    T, shape = _block_problem(LOW_DOSE)
+    mask = np.zeros(shape, bool)
+    mask[:, 10:40, 10:40] = True
+    starts = []
+    for data in (T, torch.from_numpy(T)):
+        chunks = [torch.as_tensor(T[mask.reshape(-1)])]
+        starts.append(_averaged_start(chunks, data, shape, 3, 1024, "cpu", "off", [chunks[0].shape[0]],
+                                      pool_mask=mask.reshape(-1)))
+    (H, info), (Ht, info_t) = starts
+    b = info["block"]
+    whole = _pool_pixels(mask.reshape(-1, 1).astype(np.float32), shape, b)[:, 0]
+    assert info["kind"] == "averaged" and b > 1 and info["pixels"] == int((whole == 1).sum()) < whole.size
+    assert info_t == info and torch.equal(H, Ht)
+
+
+@pytest.mark.parametrize("mode", ["full", "stream"])
+def test_a_small_sample_mask_at_low_counts_falls_back_to_the_usual_start(mode):
+    """A disc mask of 109 pixels at 3 counts per bin holds fewer whole blocks than materials.  The fit warns and uses
+    the start it has without the averaged start."""
+    T, shape = _block_problem(LOW_DOSE, views=1)
+    yy, xx = np.mgrid[:shape[1], :shape[2]]
+    mask = (yy - 32) ** 2 + (xx - 32) ** 2 < 6 ** 2
+    assert mask.sum() == 109
+    T = T.reshape(shape[1], shape[2], -1)
+    with pytest.warns(UserWarning, match="averaged start was not used"):
+        W, H = hsnt.dehydrate(T, "transmission", 3, sample_mask=mask, mode=mode, averaged_start=True, verbose=0,
+                              device="cpu", max_steps=50)
+    W0, H0 = hsnt.dehydrate(T, "transmission", 3, sample_mask=mask, mode=mode, verbose=0, device="cpu", max_steps=50)
+    assert np.array_equal(W, W0) and np.array_equal(H, H0)
+
+
+def test_the_averaged_start_reuses_the_rank_estimate_counts(monkeypatch):
+    """When dehydrate estimates the rank, the averaged start takes the counts from the rank estimate and runs no fit
+    to random single pixels.  A tensor and a numpy array give the same fit."""
+    import mbirtorch.hsnt._streaming as streaming
+
+    def refuse(*args, **kwargs):
+        raise AssertionError("the averaged start fitted random single pixels to estimate the counts")
+    T, shape = _block_problem(LOW_DOSE)
+    T = T.reshape(*shape, -1)
+    monkeypatch.setattr(streaming, "_subset_fit", refuse)
+    kw = dict(mode="full", averaged_start=True, verbose=0, device="cpu", max_steps=100)
+    W, H = hsnt.dehydrate(T, "transmission", **kw)
+    Wt, Ht = hsnt.dehydrate(torch.from_numpy(T), "transmission", **kw)
+    assert np.array_equal(W, Wt) and np.array_equal(H, Ht)
+
+
+def test_open_beam_weights(dev):
+    """Weights of 1 change nothing.  Per-bin weights give the derivatives of the weighted loss, and a weighted fit of
+    counts drawn with a varying open beam has a lower Poisson negative log-likelihood than the unweighted fit."""
+    T, _, _ = _problem(dev, P=1024, K=120, dose=20.0, seed=3, dtype=torch.float64)
+    ones = torch.ones(1, T.shape[1], dtype=T.dtype, device=dev)
+    W, H, _ = _nnal_factorization(T, 3, compile_mode="off")
+    W1, H1, _ = _nnal_factorization(T, 3, compile_mode="off", weights=ones)
+    assert torch.equal(W, W1) and torch.equal(H, H1)
+
+    # The derivatives of the weighted loss match autograd.
+    w = torch.linspace(0.3, 1.7, T.shape[1], dtype=T.dtype, device=dev)[None, :]
+    X = (W @ H).detach().requires_grad_(True)
+    stable_nnal(X, T, _nnal_prep(T, w)).backward()
+    G, _ = stable_nnal_derivatives(X.detach(), T, _nnal_prep(T, w))
+    assert torch.allclose(X.grad, G, rtol=1e-10, atol=1e-12)
+
+    # Counts drawn with the open beam 20 * w: the weighted fit is the better fit of their likelihood.
+    _, Wt, Ht = _problem(dev, P=1024, K=120, dose=20.0, seed=3, dtype=torch.float64, noisy=False)
+    g = torch.Generator(device=dev).manual_seed(5)
+    I0 = 20.0 * w
+    Tw = torch.poisson(I0 * torch.exp(-(Wt @ Ht)), generator=g) / I0
+    nll = lambda W_, H_: float((I0 * (torch.exp(-(W_ @ H_)) + Tw * (W_ @ H_))).sum())
+    Wu, Hu, _ = _nnal_factorization(Tw, 3, compile_mode="off")
+    Ww, Hw, _ = _nnal_factorization(Tw, 3, compile_mode="off", weights=w)
+    assert nll(Ww, Hw) < nll(Wu, Hu)
