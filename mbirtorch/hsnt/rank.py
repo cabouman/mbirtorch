@@ -165,10 +165,9 @@ def estimate_rank(data, dataset_type="attenuation", max_rank=6, device=None, poo
             averaging off.  Defaults to 'auto'.
         verbose (int, optional): If 1, the function prints the gains and the chosen rank of each
             test.  Defaults to 0.
-        open_beam (float, numpy.ndarray or torch.Tensor, optional): The open beam counts per
-            pixel and bin, as in :func:`~mbirtorch.hsnt.dehydrate`.  Each bin's loss is weighted
-            by its count divided by the mean count, so that the estimate agrees with the one
-            in ``dehydrate``.  Defaults to None, which gives every bin the same weight.
+        open_beam (numpy.ndarray or torch.Tensor, optional): The open beam counts in each
+            spectral bin, used to weight the bins as in :func:`~mbirtorch.hsnt.dehydrate`.
+            Its shape is (bins,).  Defaults to None, which weights every bin equally.
 
     Returns:
         (rank, note, detail): The estimated rank, a one-line note that says how the rank was

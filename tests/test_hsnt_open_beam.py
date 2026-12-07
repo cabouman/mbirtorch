@@ -107,40 +107,20 @@ def test_given_spectra_with_a_per_bin_open_beam(data, mode):
 
 
 def test_a_bad_open_beam_is_refused(data):
+    """open_beam must hold one finite, positive count per bin, as a 1-D array or tensor.  A scalar or an open beam
+    scan is refused, since only the shape (bins,) is accepted."""
     T, _ = data
-    for bad, match in ((np.full(K - 1, 50.0), "spectral bins on its last axis"), (np.full((3, K - 1), 50.0), "shape"),
-                       ([50.0] * (K - 1), "spectral bins on its last axis"),
-                       (np.r_[OPEN_BEAM[:-1], 0.0], "positive"), (np.r_[OPEN_BEAM[:-1], np.nan], "finite"),
-                       (-1.0, "positive")):
+    scan = np.full((N, N, K), 50.0)
+    for bad, match in ((np.full(K - 1, 50.0), "shape"), (np.full((3, K - 1), 50.0), "shape"),
+                       ([50.0] * (K - 1), "shape"), (50.0, "shape"), (scan, "shape"), (torch.from_numpy(scan), "shape"),
+                       (np.r_[OPEN_BEAM[:-1], 0.0], "positive"), (np.r_[OPEN_BEAM[:-1], np.nan], "finite")):
         with pytest.raises(ValueError, match=match):
             hsnt.dehydrate(T, "transmission", R, open_beam=bad, verbose=0)
 
 
-def test_a_full_open_beam_scan_is_averaged_to_one_count_per_bin(data):
-    """An open beam scan of shape (scans, rows, cols, bins), as an array or a tensor, gives the fit of its per-bin
-    mean.  Single pixels may hold zero counts, as long as every bin's mean is positive."""
-    from mbirtorch.hsnt.denoise import _bin_weights
+def test_hyper_denoise_passes_the_open_beam_on(data):
+    """hyper_denoise gives the rehydrated fit of dehydrate with the same open_beam."""
     T, _ = data
-    rng = np.random.default_rng(1)
-    scan = rng.poisson(OPEN_BEAM, (2, N, N, K)).astype(np.float32)
-    assert (scan == 0).any()
-    per_bin = scan.reshape(-1, K).mean(axis=0, dtype=np.float64)
-    np.testing.assert_allclose(_bin_weights(scan, K), per_bin / per_bin.mean(), rtol=1e-12)
-    np.testing.assert_allclose(_bin_weights(torch.from_numpy(scan), K), per_bin / per_bin.mean(), rtol=1e-12)
     kw = dict(mode="full", max_steps=50, verbose=0)
-    ref = hsnt.dehydrate(T, "transmission", R, open_beam=per_bin, **kw)
-    out = hsnt.dehydrate(T, "transmission", R, open_beam=scan, **kw)
-    for a, b in zip(ref, out):
-        np.testing.assert_array_equal(a, b)
-    with pytest.raises(ValueError, match="positive"):
-        hsnt.dehydrate(T, "transmission", R, open_beam=np.zeros((N, N, K)), verbose=0)
-
-
-def test_a_tensor_scan_is_averaged_in_blocks_of_rows(data, monkeypatch):
-    """A tensor scan larger than one block of rows is summed block by block, to the same per-bin mean."""
-    import mbirtorch.hsnt._loss as loss
-    from mbirtorch.hsnt.denoise import _open_beam_per_bin
-    scan = np.random.default_rng(2).poisson(OPEN_BEAM, (3, N, N, K)).astype(np.float32)
-    monkeypatch.setattr(loss, "_CHUNK_ELEMENTS", 7 * K)
-    np.testing.assert_allclose(_open_beam_per_bin(torch.from_numpy(scan), K),
-                               scan.reshape(-1, K).mean(axis=0, dtype=np.float64), rtol=1e-12)
+    ref = hsnt.rehydrate(hsnt.dehydrate(T, "transmission", R, open_beam=OPEN_BEAM, **kw), "transmission")
+    np.testing.assert_array_equal(hsnt.hyper_denoise(T, "transmission", R, open_beam=OPEN_BEAM, **kw), ref)

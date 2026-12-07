@@ -88,7 +88,7 @@ class _MpsStandIn:
 
 
 def test_a_tensor_on_mps_is_moved_to_the_host(spheres, monkeypatch):
-    """MPS has no float64, so a tensor on MPS is moved to host memory: the data and an open beam scan."""
+    """MPS has no float64, so a tensor on MPS is moved to host memory: the data and the open beam."""
     import mbirtorch.hsnt._device as device
     assert device._off_mps(_MpsStandIn()) == "moved to the host"
     cpu_tensor = torch.zeros(3)
@@ -99,9 +99,9 @@ def test_a_tensor_on_mps_is_moved_to_the_host(spheres, monkeypatch):
         seen.append(tuple(t.shape))
         return t
     monkeypatch.setattr(device, "_off_mps", record)
-    scan = torch.ones(2, N, N, spheres.shape[-1])
-    _dehydrate(torch.from_numpy(spheres), "transmission", RANK, open_beam=scan, max_steps=5)
-    assert seen == [spheres.shape, tuple(scan.shape)]
+    open_beam = torch.ones(spheres.shape[-1])
+    _dehydrate(torch.from_numpy(spheres), "transmission", RANK, open_beam=open_beam, max_steps=5)
+    assert seen == [spheres.shape, tuple(open_beam.shape)]
 
 
 def test_a_data_tensor_on_the_device_is_counted_once_in_the_memory_plan(monkeypatch):
