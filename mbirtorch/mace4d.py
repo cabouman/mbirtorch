@@ -511,6 +511,21 @@ class MACE4DModel(ParameterHandler):
         Example:
             >>> recon_4d, recon_dict = mace.recon(sinogram, weights=weights, log_dir='./logs')
         """
+        sinogram = self._validate_sinogram(sinogram, 'sinogram')
+        if weights is not None:
+            weights = self._validate_sinogram(weights, 'weights')
+        frame_weights = None if weights is None else [weights[s] for s in self.view_slices]
+        return self._recon_frames([sinogram[s] for s in self.view_slices], frame_weights,
+                                  init_recon=init_recon, max_iterations=max_iterations,
+                                  stop_threshold_change_pct=stop_threshold_change_pct,
+                                  init_dir=init_dir, log_dir=log_dir, seed=seed)
+
+    def _recon_frames(self, frame_sinograms, frame_weights, init_recon=None, max_iterations=10,
+                      stop_threshold_change_pct=0.2, init_dir=None, log_dir=None, seed=None):
+        """This method is :meth:`recon` with one sinogram for each frame.  ``frame_sinograms[t]``
+        holds the views of frame t, and ``frame_weights[t]`` holds their weights.  None means
+        that all weights are one.  :meth:`recon_plastic_metal` uses this method, so that each
+        frame reconstructs from its own corrected copy of its views."""
         # This line is the only draw from the global random state.  Every other draw comes
         # from this seed.
         seed = int(np.random.randint(1 << 31)) if seed is None else int(seed)
@@ -522,9 +537,6 @@ class MACE4DModel(ParameterHandler):
         prox_warm_start = bool(self.get_params('prox_warm_start'))
         denoiser_warm_start = bool(self.get_params('denoiser_warm_start'))
 
-        sinogram = self._validate_sinogram(sinogram, 'sinogram')
-        if weights is not None:
-            weights = self._validate_sinogram(weights, 'weights')
         # The method does not write into an initial image that the caller supplied.
         init_is_own = init_recon is None
         if init_recon is not None:
@@ -563,8 +575,8 @@ class MACE4DModel(ParameterHandler):
             self.logger.info(f'[MACE] Start 4D reconstruction with {num_frames} time frames.')
 
         frame_agents = [
-            ForwardProxAgent(self.model_list[t], sinogram[self.view_slices[t]],
-                             weights=None if weights is None else weights[self.view_slices[t]],
+            ForwardProxAgent(self.model_list[t], frame_sinograms[t],
+                             weights=None if frame_weights is None else frame_weights[t],
                              sigma_prox=self.get_params('sigma_prox'),
                              inner_iterations=self.get_params('prox_num_iterations'),
                              device=frame_devices[t],
@@ -629,7 +641,7 @@ class MACE4DModel(ParameterHandler):
                              f"{float(self.get_params('denoise_slab_gb')):g} GB per slab")
 
         run_settings = self._run_settings(pool, init_source, global_sigma, sigma_source,
-                                          weights, max_iterations, stop_threshold_change_pct,
+                                          frame_weights, max_iterations, stop_threshold_change_pct,
                                           sigma_x, sigma_x_source, spread, batch_sizes, seed)
         run_settings['dejitter'] = dejitter
         if dejitter_note is not None:
@@ -703,6 +715,92 @@ class MACE4DModel(ParameterHandler):
             'model_params': self.params.copy(),
         }
         return result, recon_dict
+
+    def recon_plastic_metal(self, sino, weights, num_BH_iterations=1, num_constraint_update_iter=10,
+                            stop_threshold_change_pct=0.2, num_metal=1, order=3, alpha=1,
+                            beta=0.002, gamma=0.1, max_iterations=10, init_recon=None,
+                            log_dir=None, seed=None, radial_margin=None, top_margin=None,
+                            bottom_margin=None):
+        """
+        This method computes a 4D reconstruction with plastic-metal beam hardening correction.
+        It is the 4D form of ``TomographyModel.recon_plastic_metal``.  If ``num_metal`` is 0, the
+        method performs a standard 4D reconstruction.
+
+        The method alternates between the beam hardening correction of
+        ``correct_sino_plastic_metal_4d`` and a 4D reconstruction.  Every pass segments each
+        frame of the current 4D image and corrects the views of each frame on its own.  A view
+        that lies in two frames gets one corrected copy for each frame, and each frame
+        reconstructs from its own copy.  Every pass corrects ``sino``.  The regularization of
+        every frame is set once from ``sino`` and kept in every pass, so the correction changes
+        only the data.
+
+        Args:
+            sino (numpy.ndarray): The sinogram of the scan.
+            weights (numpy.ndarray or None): The weights of the reconstruction.
+            num_BH_iterations (int, optional): The number of correction and reconstruction
+                passes.  Defaults to 1.
+            num_constraint_update_iter, num_metal, order, alpha, beta, gamma: The same as in
+                ``TomographyModel.recon_plastic_metal``.
+            stop_threshold_change_pct, max_iterations, log_dir, seed: The same as in
+                :meth:`recon`, for each pass.  Each pass writes its logs to its own subfolder
+                of ``log_dir``.
+            init_recon (numpy.ndarray, optional): The 4D image that the first correction
+                segments.  None means a 4D reconstruction of ``sino``.  Defaults to None.
+            radial_margin, top_margin, bottom_margin (int or None, optional): The margins of the
+                segmentation mask.  See ``segment_plastic_metal_4d``.  Defaults to None.
+
+        Returns:
+            (recon, recon_dict): The corrected 4D reconstruction and the ``recon_dict`` of the
+            last pass, as returned by :meth:`recon`.
+
+        Example:
+            >>> recon_4d, recon_dict = mace.recon_plastic_metal(sinogram, weights, num_metal=1)
+        """
+        from .preprocess.beam_hardening_4d import correct_sino_plastic_metal_4d
+
+        if num_metal < 0:
+            raise ValueError('num_metal must be >= 0')
+        sino = sino.detach().cpu().numpy() if isinstance(sino, torch.Tensor) else np.asarray(sino)
+        sino = self._validate_sinogram(sino, 'sino')
+        if isinstance(weights, torch.Tensor):
+            weights = weights.detach().cpu().numpy()
+        if weights is not None:
+            weights = self._validate_sinogram(weights, 'weights')
+        measured_frames = [sino[s] for s in self.view_slices]
+        frame_weights = None if weights is None else [weights[s] for s in self.view_slices]
+
+        def reconstruct(frame_sinograms, init, name):
+            pass_log_dir = None if log_dir is None else os.path.join(log_dir, name)
+            return self._recon_frames(frame_sinograms, frame_weights, init_recon=init,
+                                      max_iterations=max_iterations,
+                                      stop_threshold_change_pct=stop_threshold_change_pct,
+                                      log_dir=pass_log_dir, seed=seed)
+
+        if num_metal == 0:
+            return reconstruct(measured_frames, init_recon, 'pass0')
+
+        auto_flags = [model.get_params('auto_regularize_flag') for model in self.model_list]
+        try:
+            for t, model in enumerate(self.model_list):
+                model.auto_set_regularization_params(
+                    measured_frames[t], None if frame_weights is None else frame_weights[t])
+                model.set_params(no_warning=True, auto_regularize_flag=False)
+            recon_4d = init_recon
+            if recon_4d is None:
+                recon_4d, recon_dict = reconstruct(measured_frames, None, 'pass0')
+            for i in range(num_BH_iterations):
+                if self.get_params('verbose'):
+                    self.logger.info(f'[MACE] Beam hardening correction, pass {i + 1}')
+                corrected_frames = correct_sino_plastic_metal_4d(
+                    self, sino, recon_4d, num_metal=num_metal, order=order, alpha=alpha, beta=beta,
+                    gamma=gamma, num_constraint_update_iter=num_constraint_update_iter,
+                    radial_margin=radial_margin, top_margin=top_margin,
+                    bottom_margin=bottom_margin)
+                recon_4d, recon_dict = reconstruct(corrected_frames, recon_4d, f'pass{i + 1}')
+        finally:
+            for model, flag in zip(self.model_list, auto_flags):
+                model.set_params(no_warning=True, auto_regularize_flag=flag)
+        return recon_4d, recon_dict
 
     def _prior_params(self):
         """This method returns the qGGMRF parameters of every denoiser.
