@@ -10,3 +10,9 @@ def _default_device(device=None):
     from ..tomography_model import _resolve_device
     resolved = _resolve_device('auto')
     return 'cpu' if resolved.type == 'mps' else str(resolved)
+
+
+def _off_mps(t):
+    """This function returns the tensor t in host memory when it is on an MPS device, and t
+    itself otherwise.  The hsnt fits compute in float64, which MPS does not support."""
+    return t.cpu() if t.device.type == 'mps' else t

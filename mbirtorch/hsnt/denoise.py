@@ -41,6 +41,31 @@ def _clean_transmission(T):
     return info
 
 
+def _clean_transmission_tensor(T):
+    """This function does what ``_clean_transmission`` does for a torch tensor, on the tensor's
+    device.  It leaves T unchanged, and it copies T only when an entry needs cleaning.  It returns
+    (T, info)."""
+    import torch
+    from ._loss import _CHUNK_ELEMENTS
+    info = {}
+    n_bad = n_negative = 0
+    rows = max(1, _CHUNK_ELEMENTS // max(T.shape[-1], 1))
+    for i in range(0, T.shape[0], rows):            # The counts are made in blocks of rows to limit memory.
+        finite = torch.isfinite(T[i:i + rows])
+        n_bad += finite.numel() - int(torch.count_nonzero(finite))
+        n_negative += int(torch.count_nonzero(finite & (T[i:i + rows] < 0)))
+    if not (n_bad or n_negative):
+        return T, info
+    out = T.clone()                                 # This is the only copy, and it is cleaned in place.
+    if n_bad:
+        info["nonfinite_frac"] = n_bad / T.numel()
+        out.nan_to_num_(nan=0.0, posinf=0.0, neginf=0.0)
+    if n_negative:
+        info["negative_frac"] = n_negative / T.numel()
+        out.clamp_min_(0.0)
+    return out, info
+
+
 def _warn_cleaning(info):
     if info.get("nonfinite_frac"):
         warnings.warn(f"{100 * info['nonfinite_frac']:.3g}% of the entries are NaN or have an infinite transmission; "
@@ -53,29 +78,41 @@ def _warn_cleaning(info):
 def _to_transmission(data, dataset_type):
     """This function converts the data to a float32 transmission array of shape (pixels, bins).
     It cleans the transmission array with ``_clean_transmission``.  It returns the transmission
-    array and the shape of the input."""
+    array and the shape of the input.  A torch tensor gives a tensor on the same device, and it is
+    copied only when the conversion or the cleaning needs a copy.  Any other input gives a numpy
+    array."""
+    import torch
     if dataset_type not in ("attenuation", "transmission"):
         raise ValueError("'dataset_type' must be either 'attenuation' or 'transmission'.")
-    a = _to_host(data)
+    from ._device import _off_mps
+    on_device = torch.is_tensor(data)
+    a = _off_mps(data.detach()) if on_device else _to_host(data)
     if a.ndim < 2:
-        raise ValueError(f"data must have at least one leading axis and a spectral last axis; got shape {a.shape}")
-    shape = a.shape
-    a = a.reshape(-1, shape[-1]).astype(np.float32, copy=False)
-    if dataset_type == "attenuation":
-        with np.errstate(over="ignore", invalid="ignore"):
-            T = np.exp(-a)
+        raise ValueError(f"data must have at least one leading axis and a spectral last axis; got shape {tuple(a.shape)}")
+    shape = tuple(a.shape)
+    if on_device:
+        a = a.reshape(-1, shape[-1]).to(torch.float32)
+        T = torch.exp(-a) if dataset_type == "attenuation" else a
     else:
-        T = a.copy()
-    _warn_cleaning(_clean_transmission(T))
+        a = a.reshape(-1, shape[-1]).astype(np.float32, copy=False)
+        if dataset_type == "attenuation":
+            with np.errstate(over="ignore", invalid="ignore"):
+                T = np.exp(-a)
+        else:
+            T = a.copy()
+    T, info = _clean_transmission_tensor(T) if on_device else (T, _clean_transmission(T))
+    _warn_cleaning(info)
     if not bool((T > 0).any()):
         raise ValueError("the data hold no counts: the transmission is zero everywhere")
+    if on_device:
+        return T.contiguous(), shape
     return np.ascontiguousarray(T, dtype=np.float32), shape
 
 
 def dehydrate(data, dataset_input_type="transmission", num_materials=None, *, spectra=None,
               max_steps=1000, rel_tol=1e-8, max_num_est_materials=6, device=None,
-              mode="auto", max_passes=5, sample_mask=None,
-              verbose=1, **kwargs):
+              mode="auto", max_passes=5, sample_mask=None, open_beam=None,
+              averaged_start=False, verbose=1, **kwargs):
     """This function dehydrates hyperspectral data.  It computes a non-negative factorization
     of the data in the attenuation domain.  The spectral axis of the data is always the last axis.
 
@@ -116,14 +153,34 @@ def dehydrate(data, dataset_input_type="transmission", num_materials=None, *, sp
             sample may be.  Its shape is (rows, cols) for one region shared by all views, or
             (views, rows, cols) for a region per view.  ``W`` is set to zero outside the mask
             and fit only inside it.  Defaults to None.
+        open_beam (float, numpy.ndarray or torch.Tensor, optional): The open beam counts per
+            pixel and bin.  It is a 1-D array with one count per spectral bin, or an open beam
+            scan with the :math:`N_k` bins on the last axis, such as (rows, cols, bins).  A scan
+            is averaged over its pixels to one count per bin.  Pass the open beam that the data
+            were divided by when its counts differ between bins.  The loss of each bin is then
+            weighted by the bin's count divided by the mean count, so that the fit maximizes the
+            likelihood of the counts.  The weights matter most when the counts differ strongly
+            between bins, because the bins with few counts are then the noisiest.  open_beam
+            changes only these weights.  Only the ratios between bins matter, so a scalar, or
+            the same count in every bin, gives the fit without open_beam.  Defaults to None,
+            which gives every bin the same weight.
+        averaged_start (bool, optional): If True, a fit of data with image axes, (views, rows,
+            cols, bins) or (rows, cols, bins), starts from the averaged start at low counts.
+            The averaged start is the spectra fitted to averages over square blocks of
+            neighboring pixels, each holding about 64 counts per bin.  The counts are estimated
+            from the data.  The averaged start can keep a fit at low counts out of a poor local
+            minimum.  Above about 64 counts per pixel and bin, the blocks are single pixels, and
+            the fit is the same as with False.  Defaults to False.
         verbose (int, optional): 0 prints nothing.  1 prints a summary.  2 also prints the
             search for ``num_materials``.  Defaults to 1.
 
     Returns:
         list: The list [maps, spectra].  maps is ``W``, with the pixel axes of the data followed
             by an axis of length :math:`N_m`.  spectra is ``H``, with shape :math:`(N_m, N_k)`.
-            Both are float32, and ``W H`` is the attenuation at each pixel and bin.
+            Both are float32 numpy arrays on the host, also for a tensor input.  ``W H`` is the
+            attenuation at each pixel and bin.
     """
+    import torch
     from ._device import _default_device
     from ._fit import _fit
     from .rank import _estimate_rank
@@ -133,27 +190,42 @@ def dehydrate(data, dataset_input_type="transmission", num_materials=None, *, sp
     if int(max_passes) < 0:
         raise ValueError(f"max_passes must be at least 0, got {max_passes}")
     T_all, shape = _to_transmission(data, dataset_input_type)
+    weights = _bin_weights(open_beam, shape[-1])
     device = _default_device(device)
     lead = shape[:-1]
     mask = _sample_mask(sample_mask, lead)
-    T = T_all if mask is None else np.ascontiguousarray(T_all[mask])
+    if mask is None:
+        T = T_all
+    elif torch.is_tensor(T_all):
+        T = T_all[torch.from_numpy(mask).to(T_all.device)].contiguous()
+    else:
+        T = np.ascontiguousarray(T_all[mask])
     pixels = f"{T.shape[0]}" if mask is None else f"{T.shape[0]} of {T_all.shape[0]} (sample_mask)"
     if spectra is not None:
         from ._fit import _fit_fixed_basis
         H = _check_basis(spectra, shape[-1], num_materials)
-        W, H, rep = _fit_fixed_basis(T, H, device=device, mode=mode, max_steps=max_steps, rel_tol=rel_tol)
+        W, H, rep = _fit_fixed_basis(T, H, device=device, mode=mode, max_steps=max_steps, rel_tol=rel_tol,
+                                     weights=weights)
         if verbose >= 1:
             print("dehydrate(): ")
             print("   -Spectral dimension: ", shape[-1], " -> rank: ", H.shape[0], "(the given spectra)")
             print("   -Pixels: ", pixels, f"; maps for the given basis ({rep['chunks']} chunk(s))")
     else:
         note = f"rank {num_materials} given"
+        effective_dose = None
         if num_materials is None:
-            num_materials, note, _ = _estimate_rank(T_all, spatial_shape=_spatial_shape(lead), device=device,
-                                                    max_rank=max_num_est_materials,
-                                                    verbose=max(0, verbose - 1))
+            num_materials, note, detail = _estimate_rank(T_all, spatial_shape=_spatial_shape(lead), device=device,
+                                                         max_rank=max_num_est_materials,
+                                                         verbose=max(0, verbose - 1), weights=weights)
+            effective_dose = detail["full"]["effective_dose_per_rank"][num_materials - 1]
+        if averaged_start and _spatial_shape(lead) is None:
+            warnings.warn("averaged_start has no effect: the data have no image axes, so no neighboring pixels can be "
+                          "averaged. The fit is the same as with averaged_start=False. Pass the data with its image "
+                          "axes, (views, rows, cols, bins) or (rows, cols, bins), to use it")
         W, H, rep = _fit(T, int(num_materials), device=device, mode=mode, max_steps=max_steps, rel_tol=rel_tol,
-                         max_passes=int(max_passes))
+                         max_passes=int(max_passes), weights=weights, averaged_start=bool(averaged_start),
+                         spatial_shape=_spatial_shape(lead), pool_T=None if mask is None else T_all, pool_mask=mask,
+                         effective_dose=effective_dose)
         if verbose >= 1:
             solve = f"{rep['steps']} steps" if "steps" in rep else f"streamed, {rep['passes']} polish passes"
             print("dehydrate(): ")
@@ -164,6 +236,46 @@ def dehydrate(data, dataset_input_type="transmission", num_materials=None, *, sp
         W_all[mask] = W
         W = W_all
     return [W.reshape(*lead, H.shape[0]), H]
+
+
+def _open_beam_per_bin(open_beam, bins):
+    """This function converts the ``open_beam`` of ``dehydrate`` to a float64 scalar or a 1-D
+    float64 array with one count per bin.  A full open beam scan is averaged over all axes but the
+    last.  It returns None when ``open_beam`` is None."""
+    if open_beam is None:
+        return None
+    import torch
+    shape = tuple(open_beam.shape) if torch.is_tensor(open_beam) else np.shape(open_beam)
+    if torch.is_tensor(open_beam):
+        from ._device import _off_mps
+        from ._loss import _CHUNK_ELEMENTS
+        t = _off_mps(open_beam.detach())
+        if t.ndim > 1:                   # The sum runs over blocks of rows, so no float64 copy of the scan is made.
+            t = t.reshape(-1, t.shape[-1])
+            rows = max(1, _CHUNK_ELEMENTS // t.shape[1])
+            total = torch.zeros(t.shape[1], dtype=torch.float64, device=t.device)
+            for i in range(0, t.shape[0], rows):
+                total += t[i:i + rows].sum(dim=0, dtype=torch.float64)
+            t = total / t.shape[0]
+        d = t.cpu().numpy().astype(np.float64)
+    else:
+        d = _to_host(open_beam)
+        d = d.reshape(-1, d.shape[-1]).mean(axis=0, dtype=np.float64) if d.ndim > 1 else d.astype(np.float64)
+    if d.ndim == 1 and d.shape[0] != bins:
+        raise ValueError(f"open_beam must have the {bins} spectral bins on its last axis; got shape {shape}")
+    if not (np.isfinite(d).all() and (d > 0).all()):
+        raise ValueError("open_beam must be finite and positive in every bin")
+    return d
+
+
+def _bin_weights(open_beam, bins):
+    """This function converts the ``open_beam`` of ``dehydrate`` to the weight of each bin.  The
+    weight is the bin's open beam count divided by the mean count.  It returns None when every bin
+    has the same weight, so that the fit is then the unweighted fit."""
+    d = _open_beam_per_bin(open_beam, bins)
+    if d is None or d.ndim == 0 or (d == d[0]).all():
+        return None
+    return d / d.mean()
 
 
 def _sample_mask(sample_mask, lead):

@@ -45,12 +45,16 @@ def _device_memory(device):
     return free, free, "cpu", ""
 
 
-def _plan(P, K, device, spectra="mle", mode="auto", chunk_pixels=None, compile_mode="auto", warmup_pixels=16384):
+def _plan(P, K, device, spectra="mle", mode="auto", chunk_pixels=None, compile_mode="auto", warmup_pixels=16384,
+          resident_bytes=0):
     """This function chooses a full solve or a streamed solve from the available device memory.
     It returns the tuple (mode, chunk_pixels, warmup_pixels, note).  For a full solve, the two
-    pixel counts are None."""
+    pixel counts are None.  ``resident_bytes`` is the size of the data when they are already a
+    tensor on the device.  The memory they hold is not free, but the estimates below count it
+    as part of the solve, so it is added to the available memory."""
     from ._newton import _resolve_compile
     budget, total, name, remark = _device_memory(device)
+    budget += resident_bytes
     compiled = _resolve_compile(compile_mode, torch.empty(P, K, device="meta"), device) == "on"
     if compiled and torch.device(device).type == "cuda":     # Without a working Triton, 'on' runs eager.
         from ..kernel_availability import triton_available
@@ -91,17 +95,85 @@ def _check_host_memory(n_bytes, what):
         warnings.warn(f"{what} needs {n_bytes / 2**30:.1f} GiB of the {avail / 2**30:.1f} GiB of host memory available")
 
 
-def _loss(W, H, T_host, device):
-    """This function computes the float64 NNAL loss of W @ H against the data in host memory.
-    It moves the data to the device in chunks of pixels."""
-    from ._loss import stable_nnal
+def _averaged_start(chunks, T_pool, spatial_shape, rank, warmup, device, compile_mode, sizes, weights=None,
+                    pool_mask=None, effective_dose=None, streamed=True):
+    """This function returns the starting spectra of a fit, and a dict that says how it found
+    them.  At low counts, the spectra are fitted to averages over square blocks of neighboring
+    pixels, and each average holds about ``rank._POOL_COUNTS`` counts per bin.  This is the
+    averaged start.  It avoids local minima that a fit can reach from single pixels.
+
+    The fit keeps its usual start when the blocks would be single pixels, or when fewer whole
+    blocks than ``rank`` lie inside the sample mask.  The function then returns None as the
+    spectra, so that a full fit uses its default start.  For a streamed fit, it returns the
+    spectra of the fit to random single pixels when it has computed them, because the streamed
+    fit starts from that fit.
+
+    ``T_pool`` holds the transmission of every pixel of ``spatial_shape`` (views, rows, cols), in
+    that order.  A tensor is averaged on its own device.  ``pool_mask`` is None or a boolean array
+    with one entry per pixel of ``T_pool``.  When it is given, only the blocks that lie wholly
+    inside it are fitted.  ``effective_dose`` is the estimated counts per pixel and bin, such as
+    the rank estimate's.  When it is None, it is estimated from the residual of the streamed
+    fit's start on random single pixels."""
+    from ._streaming import _START_MAX_STEPS, _START_REL_TOL, _subset_fit
+    from .factorization import _nnal_factorization
+    from .rank import _loss_and_residual, _on_device, _pool_block, _pool_pixels, _subsample
+    H_single, source = None, "rank estimate"
+    if effective_dose is None:
+        T_sub, W_sub, H_single = _subset_fit(chunks, rank, warmup, device, compile_mode, sizes=sizes, weights=weights)
+        effective_dose = 1.0 / max(_loss_and_residual(T_sub, W_sub, H_single, weights)[1], np.finfo(np.float64).tiny)
+        del T_sub, W_sub
+        source = "residual"
+    block = _pool_block(effective_dose, T_pool.shape[0], T_pool.shape[1], spatial_shape)
+    info = dict(effective_dose=float(effective_dose), dose_from=source, block=block)
+    usual = (H_single if streamed else None), dict(info, kind="subset" if streamed else "default")
+    if block <= 1:
+        return usual
+    pooled = _pool_pixels(T_pool, spatial_shape, block)
+    if pool_mask is not None:
+        inside = _pool_pixels(np.asarray(pool_mask, dtype=np.float32).reshape(-1, 1), spatial_shape, block)[:, 0] == 1
+        pooled = pooled[torch.from_numpy(inside).to(pooled.device) if torch.is_tensor(pooled) else inside]
+    if pooled.shape[0] < rank:
+        note = (f"the averaged start was not used: only {pooled.shape[0]} whole blocks of {block}x{block} pixels lie "
+                f"inside the sample mask, fewer than the {rank} materials")
+        warnings.warn(f"{note}. The fit starts as with averaged_start=False, and its result is that fit's. A larger "
+                      "sample_mask would allow the averaged start")
+        return usual[0], dict(usual[1], note=note)
+    Tp = _on_device(_subsample(pooled, warmup), device)
+    _, H, _ = _nnal_factorization(Tp, rank, max_steps=_START_MAX_STEPS, rel_tol=_START_REL_TOL,
+                                  compile_mode=compile_mode, weights=weights)
+    return H, dict(info, kind="averaged", pixels=int(Tp.shape[0]))
+
+
+def _resident_bytes(T, device):
+    """This function returns the size in bytes of T when T is a tensor on ``device``, and 0
+    otherwise."""
+    if not torch.is_tensor(T):
+        return 0
+    want = torch.device(device)
+    if want.type == "cuda" and want.index is None:
+        want = torch.device("cuda", torch.cuda.current_device())
+    return T.numel() * T.element_size() if T.device == want else 0
+
+
+def _rows(T, start, stop):
+    """This function returns the rows start to stop of T as a tensor.  T is a numpy array or a
+    tensor, and the rows of a tensor stay on its device."""
+    return T[start:stop] if torch.is_tensor(T) else torch.from_numpy(T[start:stop])
+
+
+def _loss(W, H, T_host, device, weights=None):
+    """This function computes the float64 NNAL loss of W @ H against the data.  The data are a
+    numpy array or a tensor.  It moves the data to the device in chunks of pixels.  With
+    ``weights``, one weight per bin, the loss is the weighted loss (see ``_loss._nnal_prep``)."""
+    from ._loss import _nnal_prep, _weights_tensor, stable_nnal
     from ._loss import _CHUNK_ELEMENTS
     Hd = H.to(device).double()
+    wd = _weights_tensor(weights, device, torch.float64)
     chunk = max(1, _CHUNK_ELEMENTS // T_host.shape[1])
     total = 0.0
     for i in range(0, T_host.shape[0], chunk):
-        Tc = torch.from_numpy(T_host[i:i + chunk]).to(device).double()
-        total += stable_nnal(W[i:i + chunk].to(device).double() @ Hd, Tc).item()
+        Tc = _rows(T_host, i, i + chunk).to(device).double()
+        total += stable_nnal(W[i:i + chunk].to(device).double() @ Hd, Tc, _nnal_prep(Tc, wd)).item()
     return total
 
 
@@ -117,7 +189,7 @@ def _report_zero_counts(rep, W, H, T, device, chunk):
     on_zero = torch.zeros(Hd.shape[0], dtype=torch.float64, device=device)
     at_bound = torch.zeros(Hd.shape[0], dtype=torch.int64, device=device)
     for i in range(0, T.shape[0], chunk):
-        Tc = T[i:i + chunk] if torch.is_tensor(T) else torch.from_numpy(T[i:i + chunk])
+        Tc = _rows(T, i, i + chunk)
         Wc, Tc = W[i:i + chunk].to(device), Tc.to(device)
         m, n = _zero_count_divergence(Wc, Hd, Tc)
         x_max, n_above = max(x_max, m), n_above + n
@@ -141,14 +213,17 @@ def _report_zero_counts(rep, W, H, T, device, chunk):
 
 
 def _fit_fixed_basis(T, H, device="cpu", mode="auto", chunk_pixels=None, max_steps=1000, rel_tol=1e-8,
-                     compile_mode="auto", report=None):
+                     compile_mode="auto", report=None, weights=None):
     """This function computes the maps W >= 0 for a fixed basis H.  It uses block Newton steps on
     chunks of pixels.  It returns (W, H, report), and it fills ``report`` in the same way as
-    :func:`_fit`."""
+    :func:`_fit`.  The argument ``weights`` is as in :func:`_fit`."""
+    from ._loss import _weights_tensor
     from ._newton import _resolve_compile, solve_W
     P, K = T.shape
     Hd = torch.as_tensor(np.ascontiguousarray(H, dtype=np.float32), device=device)
-    mode, chunk, _, note = _plan(P, K, device, "basis", mode, chunk_pixels, compile_mode)
+    wd = _weights_tensor(weights, device)
+    mode, chunk, _, note = _plan(P, K, device, "basis", mode, chunk_pixels, compile_mode,
+                                 resident_bytes=_resident_bytes(T, device))
     chunk = P if mode == "full" else chunk
     rep = {} if report is None else report
     rep.update(mode=mode, memory_plan=note, spectra="given basis", chunks=-(-P // chunk))
@@ -159,15 +234,15 @@ def _fit_fixed_basis(T, H, device="cpu", mode="auto", chunk_pixels=None, max_ste
     t0 = time.perf_counter()
     parts = []
     for i in range(0, P, chunk):
-        Tc = torch.from_numpy(T[i:i + chunk]).to(device)
+        Tc = _rows(T, i, i + chunk).to(device)
         parts.append(solve_W(Tc, Hd, max_steps=max_steps, rel_tol=rel_tol,
-                             compile_mode=_resolve_compile(compile_mode, Tc)).cpu())
+                             compile_mode=_resolve_compile(compile_mode, Tc), weights=wd).cpu())
         del Tc
     W = torch.cat(parts)
     if device.startswith("cuda"):
         torch.cuda.synchronize(device)
     rep["solve_seconds"] = round(time.perf_counter() - t0, 2)
-    rep["loss_mle"] = rep["loss_final"] = _loss(W, Hd, T, device)
+    rep["loss_mle"] = rep["loss_final"] = _loss(W, Hd, T, device, weights)
     log.info("maps for the given basis: %s, %d chunk(s) in %.1f s, loss %.6g", mode, rep["chunks"],
              rep["solve_seconds"], rep["loss_final"])
     _report_zero_counts(rep, W, Hd, T, device, chunk)
@@ -178,37 +253,68 @@ def _fit_fixed_basis(T, H, device="cpu", mode="auto", chunk_pixels=None, max_ste
 
 
 def _fit(T, rank, device="cpu", mode="auto", chunk_pixels=None, max_steps=1000, rel_tol=1e-8, max_passes=5,
-         warmup_pixels=16384, compile_mode="auto", report=None):
-    """This function fits the transmission T at the given rank.  T is a float32 numpy array with
-    shape (pixels, bins).  The function returns (W, H, report).  W and H are the numpy factors,
+         warmup_pixels=16384, compile_mode="auto", report=None, weights=None, averaged_start=False,
+         spatial_shape=None, pool_T=None, pool_mask=None, effective_dose=None):
+    """This function fits the transmission T at the given rank.  T is a float32 numpy array or
+    tensor with shape (pixels, bins).  A tensor on the solve's device is used without a copy.
+    The function returns (W, H, report).  W and H are the numpy factors,
     and ``report`` is a dict that describes what the fit did.
 
+    When ``averaged_start`` is True and ``spatial_shape`` (views, rows, cols) is given, the fit
+    takes its starting spectra from ``_averaged_start``, and report['start'] says how.  When T
+    holds only the pixels inside a sample mask, ``pool_T`` holds every pixel of that shape and
+    ``pool_mask`` marks the pixels of T.  ``effective_dose`` is the estimated counts per pixel and
+    bin, or None.
+
     The function fills ``report`` in place.  As a result, the caller has the memory plan even
-    when the solve fails.
+    when the solve fails.  The argument ``weights`` is None or a numpy array with one weight per
+    bin, such as the open beam count of each bin divided by its mean.  Each entry's loss is then
+    multiplied by the weight of its bin.  The reported losses are the weighted losses.
     """
+    from ._loss import _weights_tensor
     from ._streaming import _stream_factorization
     from .factorization import _nnal_factorization
     P, K = T.shape
-    mode, chunk, warmup, note = _plan(P, K, device, "mle", mode, chunk_pixels, compile_mode, warmup_pixels)
+    mode, chunk, warmup, note = _plan(P, K, device, "mle", mode, chunk_pixels, compile_mode, warmup_pixels,
+                                      resident_bytes=_resident_bytes(T, device))
     rep = {} if report is None else report
     rep.update(mode=mode, memory_plan=note)
+    if averaged_start:
+        rep["start"] = dict(kind="default" if mode == "full" else "subset",
+                            note="the averaged start needs data with image axes")
     if mode == "stream":
         rep["chunk_pixels"] = chunk
         if str(device).startswith("cuda"):           # Each chunk and the next one are held as pinned host copies.
             _check_host_memory(2 * min(chunk, P) * K * T.dtype.itemsize, "the stream's pinned chunk copies")
     t0 = time.perf_counter()
     stats = {}
+    wd = _weights_tensor(weights, device)
+    # The fits of the start and of the streamed solve change their array shapes, so they are
+    # compiled only when compile_mode is 'on'.
+    start_compile = "on" if compile_mode == "on" else "off"
+    use_start = averaged_start and spatial_shape is not None
+    H0 = None
     if mode == "full":
-        Td = torch.from_numpy(T).to(device)
-        W, H, steps = _nnal_factorization(Td, rank, max_steps=max_steps, rel_tol=rel_tol, compile_mode=compile_mode)
+        Td = _rows(T, 0, P).to(device)
+        if use_start:
+            H0, rep["start"] = _averaged_start([Td], Td if pool_T is None else pool_T, spatial_shape, rank,
+                                               warmup_pixels, device, start_compile, [P], weights=wd, pool_mask=pool_mask,
+                                               effective_dose=effective_dose, streamed=False)
+        W, H, steps = _nnal_factorization(Td, rank, max_steps=max_steps, rel_tol=rel_tol, compile_mode=compile_mode,
+                                          weights=wd, H_init=H0)
         rep["steps"] = int(steps)
     else:
-        chunks = [torch.from_numpy(T[i:i + chunk]) for i in range(0, P, chunk)]
+        chunks = [_rows(T, i, i + chunk) for i in range(0, P, chunk)]
+        sizes = [c.shape[0] for c in chunks]
+        if use_start:
+            H0, rep["start"] = _averaged_start(chunks, T if pool_T is None else pool_T, spatial_shape, rank, warmup,
+                                               device, start_compile, sizes, weights=wd, pool_mask=pool_mask,
+                                               effective_dose=effective_dose, streamed=True)
         W_chunks, H, passes = _stream_factorization(chunks, rank, max_passes=max_passes, rel_tol=rel_tol,
                                                     warmup_pixels=warmup, device=device,
                                                     verbose=int(log.isEnabledFor(logging.DEBUG)), stats=stats,
-                                                    compile_mode="on" if compile_mode == "on" else "off",
-                                                    chunk_sizes=[c.shape[0] for c in chunks])
+                                                    compile_mode=start_compile, chunk_sizes=sizes, H_init=H0,
+                                                    weights=wd)
         W = torch.cat(W_chunks)
         rep.update(passes=int(passes), loss_per_pass=stats.get("loss"), kkt_per_pass=stats.get("kkt"))
         Td = None
@@ -216,7 +322,7 @@ def _fit(T, rank, device="cpu", mode="auto", chunk_pixels=None, max_steps=1000, 
         torch.cuda.synchronize(device)
     rep["solve_seconds"] = round(time.perf_counter() - t0, 2)
     if mode == "full":
-        rep["loss_mle"] = _loss(W, H, T, device)
+        rep["loss_mle"] = _loss(W, H, T, device, weights)
     else:                                            # The loss of the last pass is at the final W and H.
         rep["loss_mle"] = stats["loss"][-1]
     steps_text = f"{rep['steps']} steps" if "steps" in rep else f"{rep['passes']} polish passes"
