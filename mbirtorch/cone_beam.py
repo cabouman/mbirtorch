@@ -546,7 +546,9 @@ class ConeBeamModel(TomographyModel):
         det_row_radius = int(np.ceil(np.ceil(max_voxel_pitch * max_magnification / delta_det)
                                      / 2))
         min_voxel_pitch = min(delta_voxel, delta_voxel_row, delta_voxel_slice)
-        max_voxels_per_detector = delta_det / (min_magnification * min_voxel_pitch)
+        # The slice radius counts the slices that project onto one detector row, so it uses
+        # the row pitch.
+        max_voxels_per_detector = delta_det_row / (min_magnification * min_voxel_pitch)
         vox_slice_radius = int(np.ceil(np.ceil(max_voxels_per_detector) / 2))
         max_in_plane_pitch = max(delta_voxel, delta_voxel_row)
         det_channel_radius = int(np.ceil(np.ceil(max_in_plane_pitch * max_magnification
