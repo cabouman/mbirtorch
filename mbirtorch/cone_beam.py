@@ -657,13 +657,16 @@ class ConeBeamModel(TomographyModel):
         """This method applies the FDK filter to a sinogram.
 
         The method multiplies each detector element by the FDK cosine weight.  It then applies
-        the row filter and scales the result by a factor that depends on the voxel size.
+        the row filter and scales the result by a factor that depends on the voxel size.  For a
+        flat detector, it then multiplies each detector element by a second cosine weight, so
+        that back projection with the adjoint of the forward projector gives the FDK result.
         """
         sinogram = self._shard_sinogram(sinogram)
         # The sinogram can be a Shards container, so the shape comes from the parameters.
         _, num_rows, num_channels = (int(x) for x in
                                      self.get_params('sinogram_shape'))
-        source_detector_dist = self.get_params('source_detector_dist')
+        source_detector_dist, use_curved_detector = self.get_params(
+            ['source_detector_dist', 'use_curved_detector'])
         (delta_voxel, delta_det_row, delta_det_channel, voxel_row_aspect,
          voxel_slice_aspect) = self.get_params(
             ['delta_voxel', 'delta_det_row', 'delta_det_channel',
@@ -685,11 +688,22 @@ class ConeBeamModel(TomographyModel):
         weight_t = torch.as_tensor(weight_map.astype(np.float32),
                                    device=self.torch_device)
 
+        # The back projector weights of a flat detector contain the factor
+        # 1 / (cos(fan angle) * cos(cone angle)).  This weight cancels that factor.
+        post_weight_t = None
+        if not use_curved_detector:
+            post_weight_map = (source_detector_dist
+                               / np.sqrt(source_detector_dist ** 2 + u_grid ** 2)) \
+                * (source_detector_dist / np.sqrt(source_detector_dist ** 2 + v_grid ** 2))
+            post_weight_t = torch.as_tensor(post_weight_map.astype(np.float32),
+                                            device=self.torch_device)
+
         alpha = delta_det_row / (voxel_volume * M_0)
         return self._apply_direct_recon_filter(sinogram, filter_name,
                                                filter_scale=alpha,
                                                output_sharded=output_sharded,
-                                               row_weight=weight_t)
+                                               row_weight=weight_t,
+                                               post_weight=post_weight_t)
 
     def helical_fdk_z_weight(self, recon, sinogram):
         """This method scales each slice of a helical FDK reconstruction.
