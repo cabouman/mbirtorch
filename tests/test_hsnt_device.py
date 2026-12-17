@@ -15,6 +15,8 @@ RANK = 3
 ROUNDING_RTOL = 1e-4                                    # a GPU solve or a different exp rounds differently
 LOW_DOSE = 3.0                                          # counts per bin low enough for the rank estimate to average pixels
 
+pytestmark = pytest.mark.usefixtures("one_torch_thread")
+
 
 @pytest.fixture(scope="module")
 def spheres():

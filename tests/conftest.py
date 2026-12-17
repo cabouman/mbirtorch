@@ -11,6 +11,17 @@ if torch.cuda.is_available():
     torch.zeros(1, device="cuda")
 
 
+@pytest.fixture(scope="module")
+def one_torch_thread():
+    """This fixture sets torch to one intra-op thread for the tests of a module.  Use it in a module whose tests
+    run many small CPU operations.  Without it, each parallel test worker starts one thread per core, and the
+    workers then compete for the cores."""
+    n = torch.get_num_threads()
+    torch.set_num_threads(1)
+    yield
+    torch.set_num_threads(n)
+
+
 def available_devices():
     devices = ["cpu"]
     if torch.backends.mps.is_available():
