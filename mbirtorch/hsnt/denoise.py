@@ -111,7 +111,7 @@ def _to_transmission(data, dataset_type):
 
 def dehydrate(data, dataset_input_type="transmission", num_materials=None, *, spectra=None,
               max_steps=1000, rel_tol=1e-8, max_num_est_materials=6, device=None,
-              mode="auto", max_passes=5, sample_mask=None, open_beam=None,
+              mode="auto", max_passes=5, sample_mask=None, open_beam_per_bin=None,
               verbose=1, **kwargs):
     """This function dehydrates hyperspectral data.  It computes a non-negative factorization
     of the data in the attenuation domain.  The spectral axis of the data is always the last axis.
@@ -153,7 +153,7 @@ def dehydrate(data, dataset_input_type="transmission", num_materials=None, *, sp
             sample may be.  Its shape is (rows, cols) for one region shared by all views, or
             (views, rows, cols) for a region per view.  ``W`` is set to zero outside the mask
             and fit only inside it.  Defaults to None.
-        open_beam (numpy.ndarray or torch.Tensor, optional): The open beam counts in each
+        open_beam_per_bin (numpy.ndarray or torch.Tensor, optional): The open beam counts in each
             spectral bin, used to weight the bins in the fit.  Its shape is (bins,).
             Defaults to None, which weights every bin equally.
         verbose (int, optional): 0 prints nothing.  1 prints a summary.  2 also prints the
@@ -175,7 +175,7 @@ def dehydrate(data, dataset_input_type="transmission", num_materials=None, *, sp
     if int(max_passes) < 0:
         raise ValueError(f"max_passes must be at least 0, got {max_passes}")
     T_all, shape = _to_transmission(data, dataset_input_type)
-    weights = _bin_weights(open_beam, shape[-1])
+    weights = _bin_weights(open_beam_per_bin, shape[-1])
     device = _default_device(device)
     lead = shape[:-1]
     mask = _sample_mask(sample_mask, lead)
@@ -215,29 +215,29 @@ def dehydrate(data, dataset_input_type="transmission", num_materials=None, *, sp
     return [W.reshape(*lead, H.shape[0]), H]
 
 
-def _open_beam_per_bin(open_beam, bins):
-    """This function converts the ``open_beam`` of ``dehydrate`` to a float64 array with one count
-    per bin.  It returns None when ``open_beam`` is None."""
-    if open_beam is None:
+def _open_beam_array(open_beam_per_bin, bins):
+    """This function converts the ``open_beam_per_bin`` of ``dehydrate`` to a float64 array with
+    one count per bin.  It returns None when ``open_beam_per_bin`` is None."""
+    if open_beam_per_bin is None:
         return None
     import torch
-    if torch.is_tensor(open_beam):
+    if torch.is_tensor(open_beam_per_bin):
         from ._device import _off_mps
-        d = _off_mps(open_beam.detach()).cpu().numpy().astype(np.float64)
+        d = _off_mps(open_beam_per_bin.detach()).cpu().numpy().astype(np.float64)
     else:
-        d = np.asarray(open_beam, dtype=np.float64)
+        d = np.asarray(open_beam_per_bin, dtype=np.float64)
     if d.shape != (bins,):
-        raise ValueError(f"open_beam must have shape ({bins},), one count per spectral bin; got shape {d.shape}")
+        raise ValueError(f"open_beam_per_bin must have shape ({bins},), one count per spectral bin; got shape {d.shape}")
     if not (np.isfinite(d).all() and (d > 0).all()):
-        raise ValueError("open_beam must be finite and positive in every bin")
+        raise ValueError("open_beam_per_bin must be finite and positive in every bin")
     return d
 
 
-def _bin_weights(open_beam, bins):
-    """This function converts the ``open_beam`` of ``dehydrate`` to the weight of each bin.  The
+def _bin_weights(open_beam_per_bin, bins):
+    """This function converts the ``open_beam_per_bin`` of ``dehydrate`` to the weight of each bin.  The
     weight is the bin's open beam count divided by the mean count.  It returns None when every bin
     has the same weight, so that the fit is then the unweighted fit."""
-    d = _open_beam_per_bin(open_beam, bins)
+    d = _open_beam_array(open_beam_per_bin, bins)
     if d is None or (d == d[0]).all():
         return None
     return d / d.mean()
@@ -276,7 +276,8 @@ def _check_basis(spectra, bins, num_materials):
     return H
 
 
-def hyper_denoise(data, dataset_type="attenuation", num_materials=None, open_beam=None, **kwargs):
+def hyper_denoise(data, dataset_type="attenuation", num_materials=None, open_beam_per_bin=None,
+                  **kwargs):
     """This function denoises hyperspectral data.  It calls ``dehydrate`` and then ``rehydrate``.
     The spectral axis of the data is always the last axis.
 
@@ -285,7 +286,7 @@ def hyper_denoise(data, dataset_type="attenuation", num_materials=None, open_bea
         dataset_type (str, optional): 'attenuation' or 'transmission'. Defaults to 'attenuation'.
         num_materials (int, optional): The rank.  Defaults to None, in which case
             ``dehydrate`` estimates the rank.
-        open_beam (numpy.ndarray or torch.Tensor, optional): The open beam counts in each
+        open_beam_per_bin (numpy.ndarray or torch.Tensor, optional): The open beam counts in each
             spectral bin, used to weight the bins in the fit.  Its shape is (bins,).
             Defaults to None, which weights every bin equally.
         **kwargs: The other keyword arguments of :func:`~mbirtorch.hsnt.dehydrate`.
@@ -295,7 +296,7 @@ def hyper_denoise(data, dataset_type="attenuation", num_materials=None, open_bea
     """
     _reject_unknown_keywords("hyper_denoise", {k: v for k, v in kwargs.items() if k in _L2_KEYWORDS})
     return rehydrate(dehydrate(data, dataset_input_type=dataset_type, num_materials=num_materials,
-                               open_beam=open_beam, **kwargs),
+                               open_beam_per_bin=open_beam_per_bin, **kwargs),
                      dataset_output_type=dataset_type)
 
 

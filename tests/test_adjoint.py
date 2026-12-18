@@ -48,3 +48,25 @@ def test_projector_adjointness(geometry, any_device):
     rhs = float(torch.sum(x * m.sparse_back_project(y, idx)))
     # f32 sums over many terms: run-to-run atomics noise is ~1e-6 relative.
     assert abs(lhs - rhs) / max(abs(lhs), abs(rhs), 1e-30) < 1e-4, (lhs, rhs)
+
+
+# The ratios of the detector row pitch to the detector channel pitch in the test below.
+ROW_TO_CHANNEL_PITCH_RATIOS = [0.4, 3.0, 5.0]
+
+
+@pytest.mark.parametrize('pitch_ratio', ROW_TO_CHANNEL_PITCH_RATIOS)
+def test_cone_adjointness_with_unequal_detector_pitches(pitch_ratio, any_device):
+    """The cone beam projectors are adjoint when the detector pixels are not square."""
+    torch.manual_seed(0)
+    m = small_model('cone', any_device)
+    delta_det_channel = m.get_params('delta_det_channel')
+    m.set_params(no_warning=True, delta_det_row=pitch_ratio * delta_det_channel)
+    rs = m.get_params('recon_shape')
+    idx = torch.as_tensor(mbirtorch.gen_full_indices(
+        rs, use_ror_mask=m.get_params('use_ror_mask')), dtype=torch.int64,
+        device=m.torch_device)
+    x = torch.rand((idx.shape[0], rs[2]), device=m.torch_device)
+    y = torch.rand(tuple(m.get_params('sinogram_shape')), device=m.torch_device)
+    lhs = float(torch.sum(m.sparse_forward_project(x, idx) * y))
+    rhs = float(torch.sum(x * m.sparse_back_project(y, idx)))
+    assert abs(lhs - rhs) / max(abs(lhs), abs(rhs), 1e-30) < 1e-4, (lhs, rhs)

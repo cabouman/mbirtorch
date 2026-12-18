@@ -1,4 +1,4 @@
-"""Tests for the open_beam argument of mbirtorch.hsnt.dehydrate: a per-bin open beam in full and streamed solves,
+"""Tests for the open_beam_per_bin argument of mbirtorch.hsnt.dehydrate: a per-bin open beam in full and streamed solves,
 with the spectra given, in the rank estimate, and its checks.
 
 Self-contained: a small random two-material factorization whose counts are drawn with an open beam that rises a
@@ -45,7 +45,7 @@ def test_a_per_bin_open_beam_fits_the_counts_better(data, mode):
     unweighted fit."""
     T, _ = data
     plain = hsnt.dehydrate(T, "transmission", R, mode=mode, verbose=0)
-    weighted = hsnt.dehydrate(T, "transmission", R, mode=mode, open_beam=OPEN_BEAM, verbose=0)
+    weighted = hsnt.dehydrate(T, "transmission", R, mode=mode, open_beam_per_bin=OPEN_BEAM, verbose=0)
     assert not np.array_equal(weighted[1], plain[1])
     assert weighted[0].min() >= 0 and weighted[1].min() >= 0
     assert _nll(T, *weighted) < _nll(T, *plain)
@@ -85,9 +85,9 @@ def test_the_rank_estimate_uses_the_open_beam(data):
     rank, _, detail = _estimate_rank(T.reshape(-1, K), (1, N, N), "cpu", 4, weights=OPEN_BEAM / OPEN_BEAM.mean())
     assert rank == R and detail["full"]["effective_dose"] == pytest.approx(OPEN_BEAM.mean(), rel=0.2)
     from mbirtorch.hsnt.rank import estimate_rank
-    public = estimate_rank(T, "transmission", 4, device="cpu", open_beam=OPEN_BEAM)
+    public = estimate_rank(T, "transmission", 4, device="cpu", open_beam_per_bin=OPEN_BEAM)
     assert public[0] == rank and public[2]["gains"] == detail["gains"]
-    assert hsnt.dehydrate(T, "transmission", open_beam=OPEN_BEAM, max_num_est_materials=4,
+    assert hsnt.dehydrate(T, "transmission", open_beam_per_bin=OPEN_BEAM, max_num_est_materials=4,
                           verbose=0)[1].shape == (R, K)
 
 
@@ -96,12 +96,12 @@ def test_given_spectra_with_a_per_bin_open_beam(data, mode):
     """With the spectra given, a per-bin open beam gives maps of a lower negative log-likelihood."""
     T, H = data
     plain = hsnt.dehydrate(T, "transmission", spectra=H, mode=mode, verbose=0)
-    weighted = hsnt.dehydrate(T, "transmission", spectra=H, mode=mode, open_beam=OPEN_BEAM, verbose=0)
+    weighted = hsnt.dehydrate(T, "transmission", spectra=H, mode=mode, open_beam_per_bin=OPEN_BEAM, verbose=0)
     assert np.array_equal(weighted[1], H.astype(np.float32)) and _nll(T, *weighted) < _nll(T, *plain)
 
 
 def test_a_bad_open_beam_is_refused(data):
-    """open_beam must hold one finite, positive count per bin, as a 1-D array or tensor.  A scalar or an open beam
+    """open_beam_per_bin must hold one finite, positive count per bin, as a 1-D array or tensor.  A scalar or an open beam
     scan is refused, since only the shape (bins,) is accepted."""
     T, _ = data
     scan = np.full((N, N, K), 50.0)
@@ -109,12 +109,12 @@ def test_a_bad_open_beam_is_refused(data):
                        ([50.0] * (K - 1), "shape"), (50.0, "shape"), (scan, "shape"), (torch.from_numpy(scan), "shape"),
                        (np.r_[OPEN_BEAM[:-1], 0.0], "positive"), (np.r_[OPEN_BEAM[:-1], np.nan], "finite")):
         with pytest.raises(ValueError, match=match):
-            hsnt.dehydrate(T, "transmission", R, open_beam=bad, verbose=0)
+            hsnt.dehydrate(T, "transmission", R, open_beam_per_bin=bad, verbose=0)
 
 
 def test_hyper_denoise_passes_the_open_beam_on(data):
-    """hyper_denoise gives the rehydrated fit of dehydrate with the same open_beam."""
+    """hyper_denoise gives the rehydrated fit of dehydrate with the same open_beam_per_bin."""
     T, _ = data
     kw = dict(mode="full", max_steps=50, verbose=0)
-    ref = hsnt.rehydrate(hsnt.dehydrate(T, "transmission", R, open_beam=OPEN_BEAM, **kw), "transmission")
-    np.testing.assert_array_equal(hsnt.hyper_denoise(T, "transmission", R, open_beam=OPEN_BEAM, **kw), ref)
+    ref = hsnt.rehydrate(hsnt.dehydrate(T, "transmission", R, open_beam_per_bin=OPEN_BEAM, **kw), "transmission")
+    np.testing.assert_array_equal(hsnt.hyper_denoise(T, "transmission", R, open_beam_per_bin=OPEN_BEAM, **kw), ref)

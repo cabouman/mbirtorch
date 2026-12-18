@@ -143,7 +143,7 @@ def _subsample(T, n):
 
 
 def estimate_rank(data, dataset_type="attenuation", max_rank=6, device=None, pool="auto", verbose=0,
-                  open_beam=None):
+                  open_beam_per_bin=None):
     """This function estimates the number of spectral components in a hyperspectral dataset.
     The spectral axis of the data is always the last axis.
 
@@ -165,7 +165,7 @@ def estimate_rank(data, dataset_type="attenuation", max_rank=6, device=None, poo
             averaging off.  Defaults to 'auto'.
         verbose (int, optional): If 1, the function prints the gains and the chosen rank of each
             test.  Defaults to 0.
-        open_beam (numpy.ndarray or torch.Tensor, optional): The open beam counts in each
+        open_beam_per_bin (numpy.ndarray or torch.Tensor, optional): The open beam counts in each
             spectral bin, used to weight the bins as in :func:`~mbirtorch.hsnt.dehydrate`.
             Its shape is (bins,).  Defaults to None, which weights every bin equally.
 
@@ -176,7 +176,7 @@ def estimate_rank(data, dataset_type="attenuation", max_rank=6, device=None, poo
     from .denoise import _bin_weights, _spatial_shape, _to_transmission
     T, shape = _to_transmission(data, dataset_type)
     return _estimate_rank(T, _spatial_shape(shape[:-1]), device, max_rank, pool=pool, verbose=verbose,
-                          weights=_bin_weights(open_beam, shape[-1]))
+                          weights=_bin_weights(open_beam_per_bin, shape[-1]))
 
 
 def _estimate_rank(T, spatial_shape=None, device=None, max_rank=6, subsample=16384, pool="auto", verbose=0,

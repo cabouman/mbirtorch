@@ -79,11 +79,24 @@ def _cone_channel_coordinate(x, y, pixel_mag, magnification,
     return source_detector_dist * torch.atan2(x, source_iso_dist - y)
 
 
+def _cone_detector_mag(pixel_mag, u, source_detector_dist, use_curved_detector):
+    """This function returns the magnification of each position onto the detector.
+
+    ``pixel_mag`` is the magnification onto a flat detector, and ``u`` is the detector
+    coordinate along the channels.  For a flat detector, the function returns ``pixel_mag``.
+    For a curved detector, the function returns ``pixel_mag * cos(fan angle)``, which is
+    source_detector_dist divided by the horizontal distance from the source to the position.
+    """
+    if not use_curved_detector:
+        return pixel_mag
+    return pixel_mag * torch.cos(u / source_detector_dist)
+
+
 def _cone_row_coordinate(pixel_mag, z):
     """This function returns the detector coordinate v along the rows.
 
-    The coordinate v is the height z of a point multiplied by its magnification.  This formula
-    holds for both flat and curved detectors.
+    The coordinate v is the height z of a point multiplied by its magnification onto the
+    detector.  For a curved detector, ``pixel_mag`` must come from ``_cone_detector_mag``.
     """
     return pixel_mag * z
 
@@ -96,7 +109,7 @@ def _cone_horizontal_data(pixel_indices, angles, num_rows, num_cols, num_channel
     views.
 
     It returns (n_p, centers, W_p_c, weight_scale, pixel_mag).  Each output has shape (Vb, P).
-    ``pixel_mag`` is the magnification of each pixel.
+    ``pixel_mag`` is the magnification of each pixel onto the detector.
     """
     x, y, pixel_mag = _cone_pixel_xy_mag(pixel_indices, angles, num_rows, num_cols,
                                          delta_voxel, delta_voxel_row,
@@ -108,6 +121,7 @@ def _cone_horizontal_data(pixel_indices, angles, num_rows, num_cols, num_channel
                                                device=u.device))
     else:
         theta = u / source_detector_dist
+    pixel_mag = _cone_detector_mag(pixel_mag, u, source_detector_dist, use_curved_detector)
 
     n_p = channel_index(u, delta_det_channel, det_channel_offset, num_channels)
     footprint_xy = torch.maximum((angles[:, None] - theta).cos().abs() * delta_voxel,
@@ -460,7 +474,7 @@ class ConeBeamModel(TomographyModel):
         u = _cone_channel_coordinate(x, y, pixel_mag, magnification, sdd, curved)
         # In a helical view, the object moves toward -z by the helical shift.
         z = points[:, 2][None, :] - z_shifts[:, None]
-        v = _cone_row_coordinate(pixel_mag, z)
+        v = _cone_row_coordinate(_cone_detector_mag(pixel_mag, u, sdd, curved), z)
         return (row_index(v, ddr, dro, num_rows_r),
                 channel_index(u, ddc, dco, num_channels))
 
@@ -532,7 +546,9 @@ class ConeBeamModel(TomographyModel):
         det_row_radius = int(np.ceil(np.ceil(max_voxel_pitch * max_magnification / delta_det)
                                      / 2))
         min_voxel_pitch = min(delta_voxel, delta_voxel_row, delta_voxel_slice)
-        max_voxels_per_detector = delta_det / (min_magnification * min_voxel_pitch)
+        # The slice radius counts the slices that project onto one detector row, so it uses
+        # the row pitch.
+        max_voxels_per_detector = delta_det_row / (min_magnification * min_voxel_pitch)
         vox_slice_radius = int(np.ceil(np.ceil(max_voxels_per_detector) / 2))
         max_in_plane_pitch = max(delta_voxel, delta_voxel_row)
         det_channel_radius = int(np.ceil(np.ceil(max_in_plane_pitch * max_magnification
@@ -657,13 +673,17 @@ class ConeBeamModel(TomographyModel):
         """This method applies the FDK filter to a sinogram.
 
         The method multiplies each detector element by the FDK cosine weight.  It then applies
-        the row filter and scales the result by a factor that depends on the voxel size.
+        the row filter and scales the result by a factor that depends on the voxel size.  It
+        then multiplies each detector element by a second cosine weight, so that back projection
+        with the adjoint of the forward projector gives the FDK result.  The weights and the
+        filter depend on whether the detector is flat or curved.
         """
         sinogram = self._shard_sinogram(sinogram)
         # The sinogram can be a Shards container, so the shape comes from the parameters.
         _, num_rows, num_channels = (int(x) for x in
                                      self.get_params('sinogram_shape'))
-        source_detector_dist = self.get_params('source_detector_dist')
+        source_detector_dist, use_curved_detector = self.get_params(
+            ['source_detector_dist', 'use_curved_detector'])
         (delta_voxel, delta_det_row, delta_det_channel, voxel_row_aspect,
          voxel_slice_aspect) = self.get_params(
             ['delta_voxel', 'delta_det_row', 'delta_det_channel',
@@ -680,16 +700,42 @@ class ConeBeamModel(TomographyModel):
         u_grid, v_grid = self.detector_mn_to_uv(m_grid, n_grid, delta_det_channel,
                                                 delta_det_row, det_channel_offset,
                                                 det_row_offset, num_rows, num_channels)
-        weight_map = source_detector_dist / np.sqrt(
-            source_detector_dist ** 2 + u_grid ** 2 + v_grid ** 2)
+        # cos_gamma is the cosine of the fan angle, and cos_phi is the cosine of the row angle.
+        cos_phi = source_detector_dist / np.sqrt(source_detector_dist ** 2 + v_grid ** 2)
+        if not use_curved_detector:
+            cos_gamma = source_detector_dist / np.sqrt(source_detector_dist ** 2 + u_grid ** 2)
+            # This is the cosine of the angle between the ray and the central ray.
+            weight_map = source_detector_dist / np.sqrt(
+                source_detector_dist ** 2 + u_grid ** 2 + v_grid ** 2)
+            # The back projector weights of a flat detector contain the factor
+            # 1 / (cos_gamma * cos_phi).  The post weight cancels that factor.
+            post_weight_map = cos_gamma * cos_phi
+            filter_factor = None
+        else:
+            # On a curved detector, u is arc length, so the fan angle is u / source_detector_dist.
+            weight_map = np.cos(u_grid / source_detector_dist) * cos_phi
+            # The back projector weights of a curved detector contain the factor 1 / cos_phi.
+            post_weight_map = cos_phi
+            # The ramp filter for equally spaced fan angles is the ramp filter multiplied by
+            # (angle / sin(angle))^2, where the angle is the filter offset in radians.
+            offset_angle = np.arange(-num_channels + 1, num_channels) \
+                * (delta_det_channel / source_detector_dist)
+            filter_factor = np.ones(offset_angle.shape)
+            nonzero = offset_angle != 0
+            filter_factor[nonzero] = (offset_angle[nonzero]
+                                      / np.sin(offset_angle[nonzero])) ** 2
         weight_t = torch.as_tensor(weight_map.astype(np.float32),
                                    device=self.torch_device)
+        post_weight_t = torch.as_tensor(post_weight_map.astype(np.float32),
+                                        device=self.torch_device)
 
         alpha = delta_det_row / (voxel_volume * M_0)
         return self._apply_direct_recon_filter(sinogram, filter_name,
                                                filter_scale=alpha,
                                                output_sharded=output_sharded,
-                                               row_weight=weight_t)
+                                               row_weight=weight_t,
+                                               post_weight=post_weight_t,
+                                               filter_factor=filter_factor)
 
     def helical_fdk_z_weight(self, recon, sinogram):
         """This method scales each slice of a helical FDK reconstruction.

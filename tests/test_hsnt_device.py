@@ -102,7 +102,7 @@ def test_a_tensor_on_mps_is_moved_to_the_host(spheres, monkeypatch):
         return t
     monkeypatch.setattr(device, "_off_mps", record)
     open_beam = torch.ones(spheres.shape[-1])
-    _dehydrate(torch.from_numpy(spheres), "transmission", RANK, open_beam=open_beam, max_steps=5)
+    _dehydrate(torch.from_numpy(spheres), "transmission", RANK, open_beam_per_bin=open_beam, max_steps=5)
     assert seen == [spheres.shape, tuple(open_beam.shape)]
 
 
@@ -130,8 +130,8 @@ def test_attenuation_from_a_tensor_matches_an_array(spheres):
 
 def test_a_tensor_and_an_array_give_the_same_fit_with_an_open_beam(spheres):
     open_beam = np.geomspace(20.0, 200.0, spheres.shape[-1])
-    _assert_same(_dehydrate(spheres, "transmission", RANK, open_beam=open_beam),
-                 _dehydrate(torch.from_numpy(spheres), "transmission", RANK, open_beam=open_beam))
+    _assert_same(_dehydrate(spheres, "transmission", RANK, open_beam_per_bin=open_beam),
+                 _dehydrate(torch.from_numpy(spheres), "transmission", RANK, open_beam_per_bin=open_beam))
 
 
 @pytest.mark.parametrize("rank", [RANK, None], ids=["rank_given", "rank_estimated"])

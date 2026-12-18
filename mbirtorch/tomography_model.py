@@ -2074,7 +2074,8 @@ class TomographyModel(ParameterHandler):
 
     # ── direct recon (FBP) machinery ──────────────────────────────────────────
     def _apply_direct_recon_filter(self, sinogram, filter_name, filter_scale,
-                                   output_sharded=False, row_weight=None):
+                                   output_sharded=False, row_weight=None,
+                                   post_weight=None, filter_factor=None):
         """This method applies the row filter of filtered back projection for a direct
         reconstruction.  The filter is scaled by ``filter_scale * pi / num_views``.
 
@@ -2087,6 +2088,12 @@ class TomographyModel(ParameterHandler):
             row_weight (tensor or None): An optional (rows, channels) weight that multiplies
                 each detector pixel before the filter.  For FDK, this is the cosine weight.  If
                 None, the method applies plain FBP filtering.
+            post_weight (tensor or None): An optional (rows, channels) weight that multiplies
+                each detector pixel after the filter.  If None, the method applies no weight
+                after the filter.
+            filter_factor (ndarray or None): An optional array with the same length as the
+                filter, 2 * num_channels - 1, that multiplies the filter.  If None, the method
+                uses the filter without change.
 
         Returns:
             The filtered sinogram.
@@ -2095,13 +2102,18 @@ class TomographyModel(ParameterHandler):
         num_views, _, num_channels = self.get_params('sinogram_shape')
         recon_filter = tomography_utils.generate_direct_recon_filter(
             num_channels, filter_name=filter_name)
+        if filter_factor is not None:
+            recon_filter = recon_filter * np.asarray(filter_factor, dtype=np.float32)
         recon_filter = recon_filter * np.float32(filter_scale * (np.pi / num_views))
         if isinstance(sinogram, _sharding.Shards):
             def filter_worker(i, d):
                 ft = torch.as_tensor(recon_filter, device=d)
                 rw = None if row_weight is None else row_weight.to(d)
-                return tomography_utils.apply_row_filter(
+                out = tomography_utils.apply_row_filter(
                     sinogram.tensors[i], ft, row_weight=rw)
+                if post_weight is not None:
+                    out *= post_weight.to(d)
+                return out
             filtered = _sharding.Shards(
                 _sharding.run_per_device(self.sino_placement.devices,
                                          filter_worker), self.sino_placement)
@@ -2109,6 +2121,8 @@ class TomographyModel(ParameterHandler):
             filter_t = torch.as_tensor(recon_filter, device=self.torch_device)
             filtered = tomography_utils.apply_row_filter(sinogram, filter_t,
                                                          row_weight=row_weight)
+            if post_weight is not None:
+                filtered *= post_weight
         return filtered if output_sharded else self._gather_sinogram(filtered)
 
     # ── loss and per-iteration statistics ─────────────────────────────────────
