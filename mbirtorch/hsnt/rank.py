@@ -142,7 +142,7 @@ def _subsample(T, n):
     return np.ascontiguousarray(T if rows is None else T[rows], dtype=np.float32)
 
 
-def estimate_rank(data, dataset_type="attenuation", max_rank=6, device=None, pool="auto", verbose=0,
+def estimate_rank(data, dataset_input_type, max_rank=6, device=None, pool="auto", verbose=0,
                   open_beam_per_bin=None):
     """This function estimates the number of spectral components in a hyperspectral dataset.
     The spectral axis of the data is always the last axis.
@@ -155,8 +155,8 @@ def estimate_rank(data, dataset_type="attenuation", max_rank=6, device=None, poo
 
     Args:
         data (numpy.ndarray or torch.Tensor): The data, with the spectral axis last.
-        dataset_type (str, optional): Either 'attenuation' or 'transmission'.  Defaults to
-            'attenuation'.
+        dataset_input_type (str): The quantity that ``data`` holds, either 'attenuation' or
+            'transmission'.  This argument has no default.
         max_rank (int, optional): The largest rank tested.  Defaults to 6.
         device (str, optional): The torch device.  Defaults to None, which selects CUDA if it is
             available and the CPU otherwise.
@@ -174,7 +174,7 @@ def estimate_rank(data, dataset_type="attenuation", max_rank=6, device=None, poo
             chosen, and a dict with the details of each test.
     """
     from .denoise import _bin_weights, _spatial_shape, _to_transmission
-    T, shape = _to_transmission(data, dataset_type)
+    T, shape = _to_transmission(data, dataset_input_type)
     return _estimate_rank(T, _spatial_shape(shape[:-1]), device, max_rank, pool=pool, verbose=verbose,
                           weights=_bin_weights(open_beam_per_bin, shape[-1]))
 

@@ -41,6 +41,22 @@ def stacks(tmp_path_factory):
     return dict(h5=str(h5))
 
 
+def test_the_data_type_must_be_stated():
+    """dehydrate and hyper_denoise have no default data type.  hyper_denoise returns attenuation unless told
+    otherwise.  rehydrate refuses a list that is not [maps, spectra]."""
+    W, H = _truth()
+    T = np.exp(-(W @ H)).reshape(ROWS, COLS, K).astype(np.float32)
+    with pytest.raises(TypeError, match="dataset_input_type"):
+        hsnt.dehydrate(T, num_materials=R, verbose=0)
+    with pytest.raises(TypeError, match="dataset_input_type"):
+        hsnt.hyper_denoise(T, num_materials=R, verbose=0)
+    maps, spectra = hsnt.dehydrate(T, "transmission", num_materials=R, verbose=0)
+    attenuation = hsnt.hyper_denoise(T, "transmission", num_materials=R, verbose=0)
+    np.testing.assert_array_equal(attenuation, hsnt.rehydrate([maps, spectra]))
+    with pytest.raises(ValueError, match="maps, spectra"):
+        hsnt.rehydrate([maps, spectra, "transmission"])
+
+
 def test_library_dehydrate_and_hyper_denoise(stacks):
     A, meta = hsnt.import_hsnt_data_hdf5(stacks["h5"])                 # (1, ROWS, COLS, K) attenuation
     assert meta["dataset_type"] == "attenuation" and A.shape == (1, ROWS, COLS, K)
@@ -53,7 +69,8 @@ def test_library_dehydrate_and_hyper_denoise(stacks):
     assert den.shape == A.shape and _relative_error(den, X) < 0.35
     est = hsnt.dehydrate(A[0], "attenuation", verbose=0)                 # rank estimated, pooling over (rows, cols)
     assert est[0].shape == (ROWS, COLS, R)
-    den_t = hsnt.hyper_denoise(np.exp(-A), "transmission", num_materials=R, verbose=0)    # transmission in and out
+    den_t = hsnt.hyper_denoise(np.exp(-A), "transmission", num_materials=R, dataset_output_type="transmission",
+                               verbose=0)                              # transmission in and out
     assert den_t.shape == A.shape and 0 < den_t.min() and _relative_error(-np.log(den_t), X) < 0.35
     T2 = np.exp(-A).reshape(-1, K).astype(np.float32)                 # the streamed fit, in chunks of 40 pixels
     W_s, H_s, rep = _fit(T2, R, mode="stream", chunk_pixels=40, max_passes=2)
@@ -70,7 +87,7 @@ def test_library_dehydrate_and_hyper_denoise(stacks):
     with pytest.raises(ValueError, match="spectra"):
         hsnt.dehydrate(A, "attenuation", spectra=basis, num_materials=R + 1, verbose=0)
     with pytest.raises(TypeError, match="MBIRJAX"):
-        hsnt.hyper_denoise(A, num_materials=R, safety_factor=2, verbose=0)          # the NMF's keywords are refused
+        hsnt.hyper_denoise(A, "attenuation", num_materials=R, safety_factor=2, verbose=0)  # NMF keywords are refused
 
 
 def test_the_hsnt_file_round_trips_both_kinds_and_the_model(tmp_path):

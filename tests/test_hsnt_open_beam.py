@@ -114,4 +114,6 @@ def test_hyper_denoise_passes_the_open_beam_on(data):
     T, _ = data
     kw = dict(mode="full", max_steps=50, verbose=0)
     ref = hsnt.rehydrate(hsnt.dehydrate(T, "transmission", R, open_beam_per_bin=OPEN_BEAM, **kw), "transmission")
-    np.testing.assert_array_equal(hsnt.hyper_denoise(T, "transmission", R, open_beam_per_bin=OPEN_BEAM, **kw), ref)
+    denoised = hsnt.hyper_denoise(T, "transmission", R, open_beam_per_bin=OPEN_BEAM, dataset_output_type="transmission",
+                                  **kw)
+    np.testing.assert_array_equal(denoised, ref)

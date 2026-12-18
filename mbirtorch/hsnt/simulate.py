@@ -67,7 +67,7 @@ def generate_hyper_data(material_basis, num_angles=1, detector_rows=64, detector
     material_projection[:, 2 * height:, width // 2:width + width // 2, 1] = material_density["Cu"] * thickness
     material_projection[:, height:2 * height, width // 2:width + width // 2, 2] = material_density["Al"] * thickness
 
-    gt_hyper_projection = rehydrate([material_projection, material_basis, 'attenuation'])
+    gt_hyper_projection = rehydrate([material_projection, material_basis])
 
     open_beam = np.full(gt_hyper_projection.shape, dosage_rate, dtype=material_basis.dtype)
 
