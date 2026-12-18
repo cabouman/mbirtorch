@@ -1,0 +1,4 @@
+{
+  "about": "Items the dependency watch must not propose before a date (ci/dependency_watch.py, parse_deferrals).  Each entry: kind (python_addition, python_removal, torch_floor or torch_exclusion), version, until (YYYY-MM-DD) and reason.  After the until date the watch proposes the item again if it is still due.",
+  "deferrals": []
+}
