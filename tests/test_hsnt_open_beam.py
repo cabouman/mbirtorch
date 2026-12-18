@@ -18,15 +18,6 @@ STREAM_CHUNK = 200                                       # Pixels per chunk in t
 KKT_WARMUP = 50                                          # A small warm-up, so the first pass starts far from the fit.
 
 
-@pytest.fixture(autouse=True, scope="module")
-def _one_torch_thread():
-    """One intra-op thread, so parallel test workers do not each start one per core."""
-    n = torch.get_num_threads()
-    torch.set_num_threads(1)
-    yield
-    torch.set_num_threads(n)
-
-
 @pytest.fixture(scope="module")
 def data():
     """The transmission (N, N, K) of counts drawn with OPEN_BEAM, and the true spectra."""

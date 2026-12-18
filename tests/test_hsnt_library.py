@@ -12,15 +12,6 @@ from hsnt_basis import material_basis
 ROWS, COLS, K, R, DOSE = 12, 10, 40, 2, 50.0
 
 
-@pytest.fixture(autouse=True, scope="module")
-def _one_torch_thread():
-    """One intra-op thread, so parallel test workers do not each start one per core."""
-    n = torch.get_num_threads()
-    torch.set_num_threads(1)
-    yield
-    torch.set_num_threads(n)
-
-
 def _truth(seed=0):
     rng = np.random.default_rng(seed)
     H = rng.uniform(0.05, 0.8, size=(R, K))

@@ -19,15 +19,6 @@ from mbirtorch.hsnt.rank import estimate_rank
 from hsnt_basis import material_basis
 
 
-@pytest.fixture(autouse=True, scope="module")
-def _one_torch_thread():
-    """One intra-op thread, so parallel test workers do not each start one per core."""
-    n = torch.get_num_threads()
-    torch.set_num_threads(1)
-    yield
-    torch.set_num_threads(n)
-
-
 @pytest.fixture
 def dev(device):
     if device == "mps":
