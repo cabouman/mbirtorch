@@ -85,7 +85,7 @@ _COMPILED_LAUNCH_KEYS = set()
 
 @_jit
 def _cone_back_kernel(n_p_ptr, centers_ptr, w_p_c_ptr, weight_scale_ptr,
-                      m0_ptr, w_p_r_ptr, pixel_mag_ptr, z_offset_ptr,
+                      m0_ptr, w_p_r_ptr, elevation_mag_ptr, z_offset_ptr,
                       sino_ptr, out_ptr,
                       num_views, num_pixels, num_channels, num_rows, band_len,
                       slice_start, sino_view_stride,
@@ -126,18 +126,18 @@ def _cone_back_kernel(n_p_ptr, centers_ptr, w_p_c_ptr, weight_scale_ptr,
                                other=0.0)
         m0 = tl.load(m0_ptr + pix_base, mask=p_mask, other=0.0)
         w_p_r = tl.load(w_p_r_ptr + pix_base, mask=p_mask, other=0.0)
-        pixel_mag = tl.load(pixel_mag_ptr + pix_base, mask=p_mask, other=0.0)
+        elevation_mag = tl.load(elevation_mag_ptr + pix_base, mask=p_mask, other=0.0)
         z_offset = tl.load(z_offset_ptr + v)
 
         # m is the detector row of slice k.  inv_cos_phi is the cone angle factor, computed
-        # from the detector height v = pixel_mag * z.
+        # from the tangent of the elevation angle, elevation_mag * z / source_detector_dist.
         m = m0[:, None] + w_p_r[:, None] * k[None, :]        # (BLOCK_P, BLOCK_L)
         m_center = _tl_floor(m + 0.5)                        # Ties carry zero weight.
         # The center is clamped before the integer conversions in the tap loop, because
         # conversion from float to int is undefined outside the int32 range.
         m_center = tl.minimum(tl.maximum(m_center, -1.0 - DET_ROW_RADIUS),
                               num_rows_f + DET_ROW_RADIUS)
-        v_det = pixel_mag[:, None] * (z_at_k[None, :] + z_offset)
+        v_det = elevation_mag[:, None] * (z_at_k[None, :] + z_offset)
         inv_cos_phi = _tl_sqrt(1.0 + (v_det * inv_sdd) * (v_det * inv_sdd))
         l_max_r = tl.minimum(w_p_r, 1.0)[:, None]
         sino_view_ptr = sino_ptr + v.to(tl.int64) * sino_view_stride
@@ -257,7 +257,7 @@ def _cone_back_view_batch_triton(sino_batch, pixel_indices, view_params_batch,
 
     angles = view_params_batch[:, 0]
     z_shifts = view_params_batch[:, 1]
-    n_p, centers, w_p_c, weight_scale, pixel_mag = _cone_horizontal_data(
+    n_p, centers, w_p_c, weight_scale, pixel_mag, elevation_mag = _cone_horizontal_data(
         pixel_indices, angles, num_recon_rows, num_recon_cols, num_channels,
         delta_voxel, delta_voxel_row, delta_det_channel, det_channel_offset,
         magnification, source_detector_dist, use_curved_detector)
@@ -274,7 +274,7 @@ def _cone_back_view_batch_triton(sino_batch, pixel_indices, view_params_batch,
     # memory.  The copy is not padded, because the kernel clamps every sinogram index.
     sino_t = sino_batch.permute(0, 2, 1).contiguous()
     contract = [t.contiguous() for t in (n_p, centers, w_p_c, weight_scale,
-                                         m0, w_p_r, pixel_mag, z_offset)]
+                                         m0, w_p_r, elevation_mag, z_offset)]
     target = (None if accumulate_into is None else _padded_accumulator(
         accumulate_into, num_pixels, band_len, launch_band, sino_batch.device))
     out = target if target is not None else torch.empty(
@@ -356,7 +356,7 @@ _cone_back_view_batch_triton._view_peak_bytes = _cone_back_view_peak_bytes
 
 @_jit
 def _cone_forward_kernel(n_p_ptr, centers_ptr, w_p_c_ptr, weight_scale_ptr,
-                         m0_ptr, w_p_r_ptr, pixel_mag_ptr, z_offset_ptr,
+                         m0_ptr, w_p_r_ptr, elevation_mag_ptr, z_offset_ptr,
                          values_ptr, out_ptr,
                          num_pixels, num_channels, num_rows, band_len,
                          slice_start, out_view_stride,
@@ -393,7 +393,7 @@ def _cone_forward_kernel(n_p_ptr, centers_ptr, w_p_c_ptr, weight_scale_ptr,
     # The fill value is 1.0, not 0.0.  A masked pixel divides by w_p_r, and 0/0 would give
     # a NaN in the float to int conversion below.
     w_p_r = tl.load(w_p_r_ptr + pix_base, mask=p_mask, other=1.0)
-    pixel_mag = tl.load(pixel_mag_ptr + pix_base, mask=p_mask, other=0.0)
+    elevation_mag = tl.load(elevation_mag_ptr + pix_base, mask=p_mask, other=0.0)
     z_offset = tl.load(z_offset_ptr + v)
 
     # This code maps each detector row to a fractional slice index.
@@ -419,9 +419,9 @@ def _cone_forward_kernel(n_p_ptr, centers_ptr, w_p_c_ptr, weight_scale_ptr,
         # is clamped.  z is still computed from the slice count of the full volume.
         in_band = (k_ind_i >= slice_start) & (k_ind_i < slice_start + band_len)
         w_slice = tl.where(in_band, w_slice, 0.0)
-        # The cone angle factor uses the slice of the tap, not the detector row.  The
-        # detector height is v = pixel_mag * z, as in the back kernel.
-        v_det = pixel_mag[:, None] * (delta_voxel_slice * (k_ind - slice_center)
+        # The cone angle factor uses the slice of the tap, not the detector row.  It is
+        # computed from elevation_mag * z, as in the back kernel.
+        v_det = elevation_mag[:, None] * (delta_voxel_slice * (k_ind - slice_center)
                                       + z_offset)
         inv_cos_phi = _tl_sqrt(1.0 + (v_det * inv_sdd) * (v_det * inv_sdd))
         # The clamp keeps the index in range.  The load mask includes in_band, so the
@@ -478,7 +478,7 @@ def _cone_forward_view_batch_triton(values, pixel_indices, view_params_batch,
                            'the torch body (see kernel_availability).')
     angles = view_params_batch[:, 0]
     z_shifts = view_params_batch[:, 1]
-    n_p, centers, w_p_c, weight_scale, pixel_mag = _cone_horizontal_data(
+    n_p, centers, w_p_c, weight_scale, pixel_mag, elevation_mag = _cone_horizontal_data(
         pixel_indices, angles, num_recon_rows, num_recon_cols, num_channels,
         delta_voxel, delta_voxel_row, delta_det_channel, det_channel_offset,
         magnification, source_detector_dist, use_curved_detector)
@@ -493,7 +493,7 @@ def _cone_forward_view_batch_triton(values, pixel_indices, view_params_batch,
     launch_rows = padded_kernel_width(int(num_rows_r))
     values = values.contiguous()
     contract = [t.contiguous() for t in (n_p, centers, w_p_c, weight_scale,
-                                         m0, w_p_r, pixel_mag, z_offset)]
+                                         m0, w_p_r, elevation_mag, z_offset)]
     # The output has the channel axis before the row axis.  It starts at zero, because
     # the kernel adds into it with atomic operations.
     out = torch.zeros((num_views, num_channels, launch_rows), dtype=_F32,

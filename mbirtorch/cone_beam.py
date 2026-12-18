@@ -108,8 +108,11 @@ def _cone_horizontal_data(pixel_indices, angles, num_rows, num_cols, num_channel
     """This function computes the inputs of the horizontal projection step for one batch of
     views.
 
-    It returns (n_p, centers, W_p_c, weight_scale, pixel_mag).  Each output has shape (Vb, P).
-    ``pixel_mag`` is the magnification of each pixel onto the detector.
+    It returns (n_p, centers, W_p_c, weight_scale, pixel_mag, elevation_mag).  Each output has
+    shape (Vb, P).  ``pixel_mag`` is the magnification of each pixel onto the detector.
+    ``elevation_mag`` is source_detector_dist divided by the horizontal distance from the source
+    to the pixel.  A voxel at height z is seen from the source at the elevation angle
+    atan(elevation_mag * z / source_detector_dist).
     """
     x, y, pixel_mag = _cone_pixel_xy_mag(pixel_indices, angles, num_rows, num_cols,
                                          delta_voxel, delta_voxel_row,
@@ -133,7 +136,12 @@ def _cone_horizontal_data(pixel_indices, angles, num_rows, num_cols, num_channel
         W_p_c = pixel_mag * (footprint_xy / delta_det_channel)
     weight_scale = (delta_voxel_row * delta_voxel) / footprint_xy
     centers = torch.round(n_p).to(torch.int32)
-    return n_p, centers, W_p_c, weight_scale, pixel_mag
+    if not use_curved_detector:
+        # theta is not used after this line, so the result is written into its memory.
+        elevation_mag = theta.cos_().mul_(pixel_mag)
+    else:
+        elevation_mag = pixel_mag
+    return n_p, centers, W_p_c, weight_scale, pixel_mag, elevation_mag
 
 
 def _cone_vertical_affine(pixel_mag, z_shifts, num_slices, delta_voxel_slice,
@@ -184,7 +192,7 @@ def _cone_forward_view_batch(values, pixel_indices, view_params_batch,
     """
     angles = view_params_batch[:, 0]
     z_shifts = view_params_batch[:, 1]
-    n_p, centers, W_p_c, weight_scale, pixel_mag = _cone_horizontal_data(
+    n_p, centers, W_p_c, weight_scale, pixel_mag, elevation_mag = _cone_horizontal_data(
         pixel_indices, angles, num_recon_rows, num_recon_cols, num_channels,
         delta_voxel, delta_voxel_row, delta_det_channel, det_channel_offset,
         magnification, source_detector_dist, use_curved_detector)
@@ -195,12 +203,12 @@ def _cone_forward_view_batch(values, pixel_indices, view_params_batch,
         pixel_mag, z_shifts, num_slices, delta_voxel_slice, delta_det_row,
         det_row_offset, recon_slice_offset, num_rows_r)
 
-    # The values are scaled by 1/cos(phi), where phi is the vertical cone angle of each voxel.
+    # The values are scaled by 1/cos(phi), where phi is the elevation angle of each voxel.
     band_len = values.shape[1]
     k = torch.arange(slice_start, slice_start + band_len, dtype=_F32, device=dev)
     z = (delta_voxel_slice * (k - (num_slices - 1) / 2.0))[None, None, :] \
         + z_offset[:, None, None]
-    v_slices = pixel_mag.unsqueeze(-1) * z
+    v_slices = elevation_mag.unsqueeze(-1) * z
     cos_phi = torch.cos(torch.atan2(v_slices, torch.as_tensor(
         source_detector_dist, dtype=_F32, device=dev)))
     scaled_values = values[None, :, :] / cos_phi
@@ -247,7 +255,7 @@ def _cone_back_view_batch(sino_batch, pixel_indices, view_params_batch,
     """
     angles = view_params_batch[:, 0]
     z_shifts = view_params_batch[:, 1]
-    n_p, centers, W_p_c, weight_scale, pixel_mag = _cone_horizontal_data(
+    n_p, centers, W_p_c, weight_scale, pixel_mag, elevation_mag = _cone_horizontal_data(
         pixel_indices, angles, num_recon_rows, num_recon_cols, num_channels,
         delta_voxel, delta_voxel_row, delta_det_channel, det_channel_offset,
         magnification, source_detector_dist, use_curved_detector)
@@ -267,7 +275,7 @@ def _cone_back_view_batch(sino_batch, pixel_indices, view_params_batch,
     k = torch.arange(slice_start, slice_start + band_len, dtype=_F32, device=dev)
     z = (delta_voxel_slice * (k - (num_slices - 1) / 2.0))[None, None, :] \
         + z_offset[:, None, None]
-    v_slices = pixel_mag.unsqueeze(-1) * z
+    v_slices = elevation_mag.unsqueeze(-1) * z
     sdd_t = torch.as_tensor(source_detector_dist, dtype=_F32, device=dev)
     cos_phi = torch.cos(torch.atan2(v_slices, sdd_t))
     slope = W_p_r.unsqueeze(-1)
@@ -700,18 +708,17 @@ class ConeBeamModel(TomographyModel):
         u_grid, v_grid = self.detector_mn_to_uv(m_grid, n_grid, delta_det_channel,
                                                 delta_det_row, det_channel_offset,
                                                 det_row_offset, num_rows, num_channels)
-        # cos_gamma is the cosine of the fan angle, and cos_phi is the cosine of the row angle.
-        cos_phi = source_detector_dist / np.sqrt(source_detector_dist ** 2 + v_grid ** 2)
         if not use_curved_detector:
-            cos_gamma = source_detector_dist / np.sqrt(source_detector_dist ** 2 + u_grid ** 2)
             # This is the cosine of the angle between the ray and the central ray.
             weight_map = source_detector_dist / np.sqrt(
                 source_detector_dist ** 2 + u_grid ** 2 + v_grid ** 2)
-            # The back projector weights of a flat detector contain the factor
-            # 1 / (cos_gamma * cos_phi).  The post weight cancels that factor.
-            post_weight_map = cos_gamma * cos_phi
+            # The back projector weights of a flat detector contain the reciprocal of this
+            # cosine.  The post weight cancels that factor.
+            post_weight_map = weight_map
             filter_factor = None
         else:
+            # cos_phi is the cosine of the elevation angle of the ray.
+            cos_phi = source_detector_dist / np.sqrt(source_detector_dist ** 2 + v_grid ** 2)
             # On a curved detector, u is arc length, so the fan angle is u / source_detector_dist.
             weight_map = np.cos(u_grid / source_detector_dist) * cos_phi
             # The back projector weights of a curved detector contain the factor 1 / cos_phi.

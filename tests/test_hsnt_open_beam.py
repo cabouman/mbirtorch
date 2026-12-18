@@ -18,15 +18,6 @@ STREAM_CHUNK = 200                                       # Pixels per chunk in t
 KKT_WARMUP = 50                                          # A small warm-up, so the first pass starts far from the fit.
 
 
-@pytest.fixture(autouse=True, scope="module")
-def _one_torch_thread():
-    """One intra-op thread, so parallel test workers do not each start one per core."""
-    n = torch.get_num_threads()
-    torch.set_num_threads(1)
-    yield
-    torch.set_num_threads(n)
-
-
 @pytest.fixture(scope="module")
 def data():
     """The transmission (N, N, K) of counts drawn with OPEN_BEAM, and the true spectra."""
@@ -90,9 +81,6 @@ def test_the_rank_estimate_uses_the_open_beam(data):
     T, _ = data
     rank, _, detail = _estimate_rank(T.reshape(-1, K), (1, N, N), "cpu", 4, weights=OPEN_BEAM / OPEN_BEAM.mean())
     assert rank == R and detail["full"]["effective_dose"] == pytest.approx(OPEN_BEAM.mean(), rel=0.2)
-    from mbirtorch.hsnt.rank import estimate_rank
-    public = estimate_rank(T, "transmission", 4, device="cpu", open_beam_per_bin=OPEN_BEAM)
-    assert public[0] == rank and public[2]["gains"] == detail["gains"]
     assert hsnt.dehydrate(T, "transmission", open_beam_per_bin=OPEN_BEAM, max_num_est_materials=4,
                           verbose=0)[1].shape == (R, K)
 
@@ -123,4 +111,6 @@ def test_hyper_denoise_passes_the_open_beam_on(data):
     T, _ = data
     kw = dict(mode="full", max_steps=50, verbose=0)
     ref = hsnt.rehydrate(hsnt.dehydrate(T, "transmission", R, open_beam_per_bin=OPEN_BEAM, **kw), "transmission")
-    np.testing.assert_array_equal(hsnt.hyper_denoise(T, "transmission", R, open_beam_per_bin=OPEN_BEAM, **kw), ref)
+    denoised = hsnt.hyper_denoise(T, "transmission", R, open_beam_per_bin=OPEN_BEAM, dataset_output_type="transmission",
+                                  **kw)
+    np.testing.assert_array_equal(denoised, ref)

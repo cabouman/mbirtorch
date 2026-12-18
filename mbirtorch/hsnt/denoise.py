@@ -75,15 +75,15 @@ def _warn_cleaning(info):
                       "zero")
 
 
-def _to_transmission(data, dataset_type):
+def _to_transmission(data, dataset_input_type):
     """This function converts the data to a float32 transmission array of shape (pixels, bins).
     It cleans the transmission array with ``_clean_transmission``.  It returns the transmission
     array and the shape of the input.  A torch tensor gives a tensor on the same device, and it is
     copied only when the conversion or the cleaning needs a copy.  Any other input gives a numpy
     array."""
     import torch
-    if dataset_type not in ("attenuation", "transmission"):
-        raise ValueError("'dataset_type' must be either 'attenuation' or 'transmission'.")
+    if dataset_input_type not in ("attenuation", "transmission"):
+        raise ValueError("'dataset_input_type' must be either 'attenuation' or 'transmission'.")
     from ._device import _off_mps
     on_device = torch.is_tensor(data)
     a = _off_mps(data.detach()) if on_device else _to_host(data)
@@ -92,10 +92,10 @@ def _to_transmission(data, dataset_type):
     shape = tuple(a.shape)
     if on_device:
         a = a.reshape(-1, shape[-1]).to(torch.float32)
-        T = torch.exp(-a) if dataset_type == "attenuation" else a
+        T = torch.exp(-a) if dataset_input_type == "attenuation" else a
     else:
         a = a.reshape(-1, shape[-1]).astype(np.float32, copy=False)
-        if dataset_type == "attenuation":
+        if dataset_input_type == "attenuation":
             with np.errstate(over="ignore", invalid="ignore"):
                 T = np.exp(-a)
         else:
@@ -109,7 +109,7 @@ def _to_transmission(data, dataset_type):
     return np.ascontiguousarray(T, dtype=np.float32), shape
 
 
-def dehydrate(data, dataset_input_type="transmission", num_materials=None, *, spectra=None,
+def dehydrate(data, dataset_input_type, num_materials=None, *, spectra=None,
               max_steps=1000, rel_tol=1e-8, max_num_est_materials=6, device=None,
               mode="auto", max_passes=5, sample_mask=None, open_beam_per_bin=None,
               verbose=1, **kwargs):
@@ -124,16 +124,16 @@ def dehydrate(data, dataset_input_type="transmission", num_materials=None, *, sp
     The algorithm fits ``W`` and ``H`` by maximum likelihood.  It assumes that :math:`T` comes
     from Poisson counts, so zero counts are handled correctly.
 
-    The input may be either 'attenuation' or 'transmission'.  The output ``W`` and ``H`` always
-    describe attenuation.
+    The input may be either 'attenuation' or 'transmission', and the caller must state which.
+    The output ``W`` and ``H`` always describe attenuation.
 
     Args:
         data (numpy.ndarray or torch.Tensor): The data, with the :math:`N_k` spectral bins on
             the last axis and the pixels on the other axes, for example (views, rows, cols).
             A NaN or infinite transmission counts as zero counts.  A negative transmission is
             clipped to zero.
-        dataset_input_type (str, optional): 'attenuation' or 'transmission'.  Defaults to
-            'transmission'.
+        dataset_input_type (str): The quantity that ``data`` holds, either 'attenuation' or
+            'transmission'.  This argument has no default.
         num_materials (int, optional): The number of spectra :math:`N_m`.  Defaults to None,
             which estimates it from the data.
         spectra (numpy.ndarray or torch.Tensor, optional): Fixed spectra ``H`` of shape
@@ -276,28 +276,32 @@ def _check_basis(spectra, bins, num_materials):
     return H
 
 
-def hyper_denoise(data, dataset_type="attenuation", num_materials=None, open_beam_per_bin=None,
-                  **kwargs):
+def hyper_denoise(data, dataset_input_type, num_materials=None, open_beam_per_bin=None,
+                  dataset_output_type="attenuation", **kwargs):
     """This function denoises hyperspectral data.  It calls ``dehydrate`` and then ``rehydrate``.
     The spectral axis of the data is always the last axis.
 
     Args:
         data (numpy.ndarray or torch.Tensor): The data.  The last axis is the spectral axis.
-        dataset_type (str, optional): 'attenuation' or 'transmission'. Defaults to 'attenuation'.
+        dataset_input_type (str): The quantity that ``data`` holds, either 'attenuation' or
+            'transmission'.  This argument has no default.
         num_materials (int, optional): The rank.  Defaults to None, in which case
             ``dehydrate`` estimates the rank.
         open_beam_per_bin (numpy.ndarray or torch.Tensor, optional): The open beam counts in each
             spectral bin, used to weight the bins in the fit.  Its shape is (bins,).
             Defaults to None, which weights every bin equally.
+        dataset_output_type (str, optional): The quantity to return, either 'attenuation' or
+            'transmission'.  Defaults to 'attenuation'.
         **kwargs: The other keyword arguments of :func:`~mbirtorch.hsnt.dehydrate`.
 
     Returns:
-        numpy.ndarray: The denoised float32 data, with the shape and dataset_type of the input.
+        numpy.ndarray: The denoised float32 data, with the shape of the input.  It holds the
+            quantity that ``dataset_output_type`` names.
     """
     _reject_unknown_keywords("hyper_denoise", {k: v for k, v in kwargs.items() if k in _L2_KEYWORDS})
-    return rehydrate(dehydrate(data, dataset_input_type=dataset_type, num_materials=num_materials,
+    return rehydrate(dehydrate(data, dataset_input_type=dataset_input_type, num_materials=num_materials,
                                open_beam_per_bin=open_beam_per_bin, **kwargs),
-                     dataset_output_type=dataset_type)
+                     dataset_output_type=dataset_output_type)
 
 
 def rehydrate(dehydrated, dataset_output_type="attenuation", hyperspectral_idx=None):
@@ -322,7 +326,11 @@ def rehydrate(dehydrated, dataset_output_type="attenuation", hyperspectral_idx=N
     """
     if dataset_output_type not in ("attenuation", "transmission"):
         raise ValueError("'dataset_output_type' must be either 'attenuation' or 'transmission'.")
-    maps, spectra = dehydrated[0], dehydrated[1]
+    if len(dehydrated) != 2:
+        raise ValueError(f"'dehydrated' must be the list [maps, spectra], but it has {len(dehydrated)} items.  "
+                         "The maps and spectra always describe attenuation.  State the quantity to return with "
+                         "'dataset_output_type'.")
+    maps, spectra = dehydrated
 
     if hyperspectral_idx is None:
         rehydrated_data = maps @ spectra

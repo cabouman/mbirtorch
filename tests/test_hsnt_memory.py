@@ -5,22 +5,12 @@ tests run on the CPU and describe a GPU of any size.
 """
 from types import SimpleNamespace
 
-import pytest
 import torch
 
 import mbirtorch.kernel_availability as kernel_availability
 from mbirtorch.hsnt._fit import _plan
 
 GiB = 2 ** 30
-
-
-@pytest.fixture(autouse=True, scope="module")
-def _one_torch_thread():
-    """One intra-op thread, so parallel test workers do not each start one per core."""
-    n = torch.get_num_threads()
-    torch.set_num_threads(1)
-    yield
-    torch.set_num_threads(n)
 
 
 def _fake_cuda(monkeypatch, total, free, allocated=0.0, unused=0.0, releases=True, triton=True):

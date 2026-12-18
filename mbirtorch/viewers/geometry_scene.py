@@ -1243,9 +1243,8 @@ class GeometryScene:
             # On a curved detector, the fan angle equals the arc length divided by the radius.
             fan = (u_max - u_min) / distance
             note = ('The fan angle is the detector arc divided by the '
-                    'source-detector distance.  The cone angle uses the plane '
-                    'tangent to the cylinder at the central ray, which is '
-                    'where the projector places the rows.')
+                    'source-detector distance.  The rows lie on the cylinder, '
+                    'so the cone angle is the same at every channel.')
         else:
             fan = np.arctan(u_max / distance) - np.arctan(u_min / distance)
             note = 'Both angles are subtended at the source by the flat panel.'

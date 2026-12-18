@@ -56,7 +56,7 @@ Prepare data
 ------------
 
 A scanner loader, one per supported instrument, reads the scan and returns the sinogram and the
-model in one call: ``nsi``, ``zeiss``, ``zeiss_tct``, and ``pymbir`` each have a
+model in one call: ``nsi``, ``zeiss``, ``zeiss_tct``, ``volumax``, ``metrotom``, and ``pymbir`` each have a
 ``get_sino_and_model``.  See :ref:`ScannerLoaders`.
 
 More

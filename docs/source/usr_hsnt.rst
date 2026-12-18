@@ -34,7 +34,13 @@ counts divided by the open beam.  A zero count is simply a zero transmission:
 The output ``[maps, spectra]`` takes far less memory than the data.  The data hold one value per pixel and
 bin.  The maps hold one value per pixel and material, and the spectra hold one value per material and bin.
 With a few materials and hundreds of bins, that is a reduction of about a hundred times.  The maps and spectra
-always describe attenuation.  ``rehydrate`` returns attenuation or transmission, as its ``dataset_output_type`` says.
+always describe attenuation.
+
+The data type is stated in two arguments:
+
+* ``dataset_input_type`` says what the input data hold, 'attenuation' or 'transmission'.  It has no default in
+  ``dehydrate`` and ``hyper_denoise``, because the two kinds of data cannot be told apart from their values.
+* ``dataset_output_type`` says what ``rehydrate`` and ``hyper_denoise`` return.  It defaults to 'attenuation'.
 
 A few more facts about ``dehydrate``:
 
