@@ -34,8 +34,6 @@ det_channel_offset and det_row_offset move the detector grid relative to the
 central ray.
 
 The ``flips`` argument of the predictors negates one convention at a time.
-The tests use it to show that the curved detector's row rule is the
-tangent-plane rule and not the cylinder rule.
 """
 
 import numpy as np
@@ -351,11 +349,10 @@ def predict_cone(i, j, k, view, cfg, g, flips):
     A curved detector is a cylinder of radius source_detector_dist whose axis
     passes through the source parallel to z.  Its channel coordinate is arc
     length along the cylinder, measured from the central ray and positive
-    toward +x.  Its row coordinate is the one measured empirically: the
-    projector uses the flat tangent-plane height, not the height at which the
-    ray crosses the cylinder.  Passing flips['curved_row'] = 'cylinder'
-    selects the cylinder-crossing height instead, which is how the choice was
-    settled.
+    toward +x.  Its row coordinate is the height at which the ray crosses the
+    cylinder.  Passing flips['curved_row'] = 'plane' selects the height at
+    which the ray crosses the plane tangent to the cylinder at the central
+    ray, which is the flat-detector height.
     """
     angle = flips.get('rotation_sense', 1.0) * cfg['angles'][view]
     point = rotate_about_z(voxel_center_xyz(i, j, k, g), angle)
@@ -382,7 +379,7 @@ def predict_cone(i, j, k, view, cfg, g, flips):
         dx = point[0] - source[0]
         dy = point[1] - source[1]
         u = sdd * np.arctan2(dx, -dy)
-        if flips.get('curved_row', 'plane') == 'cylinder':
+        if flips.get('curved_row', 'cylinder') == 'cylinder':
             # Height where the ray crosses the cylinder of radius sdd.
             v = sdd * point[2] / np.hypot(dx, dy)
         else:

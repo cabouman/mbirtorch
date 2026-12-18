@@ -178,3 +178,45 @@ def test_volumax_get_sino_and_model_returns_the_metadata(tmp_path):
     assert np.allclose(metadata['projections']['object_angle'], [0.0, 120.0, 240.0])
     assert metadata['projections']['source_position'].shape == (3, 3)
     assert metadata['geometry']['source_detector_dist'] == pytest.approx(150.0)
+
+
+def test_metrotom_get_sino_and_model_reads_the_scan_folder(tmp_path):
+    # A scan folder with 2 dark frames, 3 open beam frames, and 6 views of an 8 x 10 detector.
+    n, nrows, nchan, pitch = 6, 8, 10, 0.2
+    table = ''.join(f'{i:05d}  {-60.0 * i:+.7f}  +1.0  +0.0  +0.0  +0.0  +0.0  {0.01 * i:+.7f}  +0.0\n' for i in range(n))
+    log = ('detector parameters:\n'
+           f'  size: {nchan}x{nrows} pixels\n'
+           f'  pitch: ({pitch} mm, {pitch} mm)\n'
+           'geometry parameters:\n'
+           '  source location on detector: (6.5, 4.25)\n'
+           '  distance source - rotation axis: 100.0 mm\n'
+           '  distance source - detector: 300.0 mm\n'
+           'volume parameters:\n'
+           '  size: 10x10x8 voxels\n'
+           '  pitch: (0.0666 mm, 0.0666 mm, 0.0666 mm)\n'
+           f'  number of projections: {n}\n'
+           'index    angle    weight    src_shift_x  src_shift_y  src_shift_z  obj_shift_x  obj_shift_y  obj_shift_z\n'
+           + table + 'reconstruction finished\n')
+    (tmp_path / '0_reco_dll.log').write_text(log)
+    frames = np.concatenate([np.full((2, nrows, nchan), 100), np.full((3, nrows, nchan), 2100),
+                             np.full((n, nrows, nchan), 1100)]).astype('<u2')
+    frames.tofile(tmp_path / 'UncorrectedSingle.uint16')
+
+    params = mtp.metrotom.read_metrotom_log(tmp_path)
+    assert (params['num_det_rows'], params['num_det_channels'], params['num_views']) == (nrows, nchan, n)
+    assert np.allclose(params['obj_shift'][:, 1], 0.01 * np.arange(n))
+    cone_beam_params, _, view_params = mtp.metrotom.convert_metrotom_to_mbirtorch_params(params)
+    assert np.allclose(cone_beam_params['angles'], np.deg2rad(-60.0 * np.arange(n)))
+    assert np.allclose(view_params['det_channel_offset'], -3.0 * 0.01 * np.arange(n))
+    assert np.allclose(view_params['det_row_offset'], 0.0)
+
+    sino, model = mtp.metrotom.get_sino_and_model(str(tmp_path), subsample_view_factor=2, verbose=0,
+                                                  background_offset=None)
+    assert sino.shape == (3, nrows, nchan)
+    assert np.allclose(sino, np.log(2.0), atol=1e-5)
+    assert model.get_params('source_iso_dist') == pytest.approx(100.0)
+    assert model.get_params('source_detector_dist') == pytest.approx(300.0)
+    assert model.get_params('det_channel_offset') == pytest.approx((6.5 - nchan / 2.0) * pitch)
+    assert model.get_params('det_row_offset') == pytest.approx((4.25 - nrows / 2.0) * pitch)
+    assert model.get_params('delta_voxel') == pytest.approx(pitch / 3.0)
+

@@ -1,8 +1,8 @@
 name: CI
 on:
   # Tests run on pull requests, not on every push: the pull-request run
-  # gates merging, and releases have their own checks (TestPyPI rc +
-  # check_published_wheel.sh).  A pull request into prerelease runs the
+  # gates merging, and a release has its own check (a release candidate
+  # on TestPyPI).  A pull request into prerelease runs the
   # tests on one Python and skips the torch floor; a pull request into
   # main and a dispatched run test every Python and the floor.
   pull_request:

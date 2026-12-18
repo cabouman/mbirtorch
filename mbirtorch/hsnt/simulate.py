@@ -10,7 +10,7 @@ def generate_hyper_data(material_basis, num_angles=1, detector_rows=64, detector
 
     The open beam is noiseless and has dosage_rate counts in every pixel and bin.  The counts
     through the sample are Poisson.  The counts divided by the open beam give the transmission
-    that ``dehydrate`` accepts with dataset_type='transmission'.
+    that ``dehydrate`` accepts with dataset_input_type='transmission'.
 
     Args:
         material_basis: An ndarray of shape :math:`(N_m, N_k)`.  Each row is the linear
@@ -67,7 +67,7 @@ def generate_hyper_data(material_basis, num_angles=1, detector_rows=64, detector
     material_projection[:, 2 * height:, width // 2:width + width // 2, 1] = material_density["Cu"] * thickness
     material_projection[:, height:2 * height, width // 2:width + width // 2, 2] = material_density["Al"] * thickness
 
-    gt_hyper_projection = rehydrate([material_projection, material_basis, 'attenuation'])
+    gt_hyper_projection = rehydrate([material_projection, material_basis])
 
     open_beam = np.full(gt_hyper_projection.shape, dosage_rate, dtype=material_basis.dtype)
 
@@ -155,7 +155,7 @@ def generate_hyper_sinogram(ct_model, material_maps, material_basis, dosage_rate
     projections by the spectra to get the attenuation at every wavelength.  The open beam has
     ``dosage_rate`` counts in every pixel and bin.  The counts through the sample are Poisson.
     The counts divided by the open beam give the transmission that :func:`dehydrate` accepts
-    with ``dataset_type='transmission'``.
+    with ``dataset_input_type='transmission'``.
 
     Args:
         ct_model (TomographyModel): The model of the scan.

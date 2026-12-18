@@ -4,6 +4,7 @@ it solves for all pixels at once.  Otherwise, it streams chunks of pixels to the
 factorization, it computes the spectra by the method that the caller selects."""
 import logging
 import time
+import warnings
 
 import numpy as np
 import torch
@@ -11,11 +12,7 @@ import torch
 log = logging.getLogger("mbirtorch.hsnt")
 
 # This is the device memory of a full solve, in bytes per data entry, including T itself.
-_BYTES_PER_ENTRY = dict(compiled=dict(mle=41, unconstrained=42, support=42, basis=54),
-                        eager=dict(mle=58, unconstrained=60, support=60, basis=54))
-# This is the extra memory of support selection, in bytes per entry of one block of
-# ``spectra._FREE_SET_ELEMS`` entries.
-_BYTES_PER_BLOCK_ENTRY = 32
+_BYTES_PER_ENTRY = dict(compiled=dict(mle=41, basis=54), eager=dict(mle=58, basis=54))
 # This is the device memory of a streamed solve, in bytes per entry of one chunk.
 _BYTES_PER_CHUNK_ENTRY = 72
 # This is the memory in bytes that the float64 blocks of the loss and the fit quality use at
@@ -25,7 +22,6 @@ _FIXED_BYTES = 2**29
 # Otherwise, it sizes the streamed chunks and the warm-up fit to use 0.6 of the available memory.
 _FULL_SHARE, _STREAM_SHARE = 0.8, 0.6
 _MIN_WARMUP_PIXELS = 4096
-SPECTRA = ("mle", "unconstrained", "support")
 
 
 def _device_memory(device):
@@ -49,20 +45,21 @@ def _device_memory(device):
     return free, free, "cpu", ""
 
 
-def _plan(P, K, device, spectra="mle", mode="auto", chunk_pixels=None, compile_mode="auto", warmup_pixels=16384):
+def _plan(P, K, device, spectra="mle", mode="auto", chunk_pixels=None, compile_mode="auto", warmup_pixels=16384,
+          resident_bytes=0):
     """This function chooses a full solve or a streamed solve from the available device memory.
     It returns the tuple (mode, chunk_pixels, warmup_pixels, note).  For a full solve, the two
-    pixel counts are None."""
+    pixel counts are None.  ``resident_bytes`` is the size of the data when they are already a
+    tensor on the device.  The memory they hold is not free, but the estimates below count it
+    as part of the solve, so it is added to the available memory."""
     from ._newton import _resolve_compile
     budget, total, name, remark = _device_memory(device)
+    budget += resident_bytes
     compiled = _resolve_compile(compile_mode, torch.empty(P, K, device="meta"), device) == "on"
     if compiled and torch.device(device).type == "cuda":     # Without a working Triton, 'on' runs eager.
         from ..kernel_availability import triton_available
         compiled = triton_available()[0]
     need_full = P * K * _BYTES_PER_ENTRY["compiled" if compiled else "eager"][spectra] + _FIXED_BYTES
-    if spectra == "support":
-        from .spectra import _FREE_SET_ELEMS
-        need_full += min(P * K, _FREE_SET_ELEMS) * _BYTES_PER_BLOCK_ENTRY
     note = (f"{name}: {budget / 2**30:.1f} GiB available of {total / 2**30:.1f}{remark}; a full "
             f"{'compiled' if compiled else 'eager'} solve needs about {need_full / 2**30:.1f} GiB")
     if mode == "auto":
@@ -86,17 +83,48 @@ def _plan(P, K, device, spectra="mle", mode="auto", chunk_pixels=None, compile_m
     return mode, chunk_pixels, warmup, note
 
 
-def _loss(W, H, T_host, device):
-    """This function computes the float64 NNAL loss of W @ H against the data in host memory.
-    It moves the data to the device in chunks of pixels."""
-    from ._loss import stable_nnal
-    from .outputs import _CHUNK_ELEMENTS
+def _check_host_memory(n_bytes, what):
+    """This function raises MemoryError if an allocation exceeds the available CPU memory.  It
+    warns if the allocation exceeds half of the available memory."""
+    import psutil
+    avail = psutil.virtual_memory().available
+    if n_bytes > avail:
+        raise MemoryError(f"{what} needs {n_bytes / 2**30:.1f} GiB of host memory but {avail / 2**30:.1f} GiB is "
+                          "available")
+    if n_bytes > 0.5 * avail:
+        warnings.warn(f"{what} needs {n_bytes / 2**30:.1f} GiB of the {avail / 2**30:.1f} GiB of host memory available")
+
+
+def _resident_bytes(T, device):
+    """This function returns the size in bytes of T when T is a tensor on ``device``, and 0
+    otherwise."""
+    if not torch.is_tensor(T):
+        return 0
+    want = torch.device(device)
+    if want.type == "cuda" and want.index is None:
+        want = torch.device("cuda", torch.cuda.current_device())
+    return T.numel() * T.element_size() if T.device == want else 0
+
+
+def _rows(T, start, stop):
+    """This function returns the rows start to stop of T as a tensor.  T is a numpy array or a
+    tensor, and the rows of a tensor stay on its device."""
+    return T[start:stop] if torch.is_tensor(T) else torch.from_numpy(T[start:stop])
+
+
+def _loss(W, H, T_host, device, weights=None):
+    """This function computes the float64 NNAL loss of W @ H against the data.  The data are a
+    numpy array or a tensor.  It moves the data to the device in chunks of pixels.  With
+    ``weights``, one weight per bin, the loss is the weighted loss (see ``_loss._nnal_prep``)."""
+    from ._loss import _nnal_prep, _weights_tensor, stable_nnal
+    from ._loss import _CHUNK_ELEMENTS
     Hd = H.to(device).double()
+    wd = _weights_tensor(weights, device, torch.float64)
     chunk = max(1, _CHUNK_ELEMENTS // T_host.shape[1])
     total = 0.0
     for i in range(0, T_host.shape[0], chunk):
-        Tc = torch.from_numpy(T_host[i:i + chunk]).to(device).double()
-        total += stable_nnal(W[i:i + chunk].to(device).double() @ Hd, Tc).item()
+        Tc = _rows(T_host, i, i + chunk).to(device).double()
+        total += stable_nnal(W[i:i + chunk].to(device).double() @ Hd, Tc, _nnal_prep(Tc, wd)).item()
     return total
 
 
@@ -112,7 +140,7 @@ def _report_zero_counts(rep, W, H, T, device, chunk):
     on_zero = torch.zeros(Hd.shape[0], dtype=torch.float64, device=device)
     at_bound = torch.zeros(Hd.shape[0], dtype=torch.int64, device=device)
     for i in range(0, T.shape[0], chunk):
-        Tc = T[i:i + chunk] if torch.is_tensor(T) else torch.from_numpy(T[i:i + chunk])
+        Tc = _rows(T, i, i + chunk)
         Wc, Tc = W[i:i + chunk].to(device), Tc.to(device)
         m, n = _zero_count_divergence(Wc, Hd, Tc)
         x_max, n_above = max(x_max, m), n_above + n
@@ -136,14 +164,17 @@ def _report_zero_counts(rep, W, H, T, device, chunk):
 
 
 def _fit_fixed_basis(T, H, device="cpu", mode="auto", chunk_pixels=None, max_steps=1000, rel_tol=1e-8,
-                     compile_mode="auto", report=None):
+                     compile_mode="auto", report=None, weights=None):
     """This function computes the maps W >= 0 for a fixed basis H.  It uses block Newton steps on
     chunks of pixels.  It returns (W, H, report), and it fills ``report`` in the same way as
-    :func:`_fit`."""
+    :func:`_fit`.  The argument ``weights`` is as in :func:`_fit`."""
+    from ._loss import _weights_tensor
     from ._newton import _resolve_compile, solve_W
     P, K = T.shape
     Hd = torch.as_tensor(np.ascontiguousarray(H, dtype=np.float32), device=device)
-    mode, chunk, _, note = _plan(P, K, device, "basis", mode, chunk_pixels, compile_mode)
+    wd = _weights_tensor(weights, device)
+    mode, chunk, _, note = _plan(P, K, device, "basis", mode, chunk_pixels, compile_mode,
+                                 resident_bytes=_resident_bytes(T, device))
     chunk = P if mode == "full" else chunk
     rep = {} if report is None else report
     rep.update(mode=mode, memory_plan=note, spectra="given basis", chunks=-(-P // chunk))
@@ -154,15 +185,15 @@ def _fit_fixed_basis(T, H, device="cpu", mode="auto", chunk_pixels=None, max_ste
     t0 = time.perf_counter()
     parts = []
     for i in range(0, P, chunk):
-        Tc = torch.from_numpy(T[i:i + chunk]).to(device)
+        Tc = _rows(T, i, i + chunk).to(device)
         parts.append(solve_W(Tc, Hd, max_steps=max_steps, rel_tol=rel_tol,
-                             compile_mode=_resolve_compile(compile_mode, Tc)).cpu())
+                             compile_mode=_resolve_compile(compile_mode, Tc), weights=wd).cpu())
         del Tc
     W = torch.cat(parts)
     if device.startswith("cuda"):
         torch.cuda.synchronize(device)
     rep["solve_seconds"] = round(time.perf_counter() - t0, 2)
-    rep["loss_mle"] = rep["loss_final"] = _loss(W, Hd, T, device)
+    rep["loss_mle"] = rep["loss_final"] = _loss(W, Hd, T, device, weights)
     log.info("maps for the given basis: %s, %d chunk(s) in %.1f s, loss %.6g", mode, rep["chunks"],
              rep["solve_seconds"], rep["loss_final"])
     _report_zero_counts(rep, W, Hd, T, device, chunk)
@@ -172,50 +203,45 @@ def _fit_fixed_basis(T, H, device="cpu", mode="auto", chunk_pixels=None, max_ste
     return W.numpy().astype(np.float32), np.asarray(H, dtype=np.float32), rep
 
 
-def _fit(T, rank, spectra="mle", dose=None, penalty="auto", wald_screen=0.0, device="cpu",
-         mode="auto", chunk_pixels=None, max_steps=1000, rel_tol=1e-8, max_passes=5, warmup_pixels=16384,
-         compile_mode="auto", report=None):
-    """This function fits the transmission T at the given rank.  T is a float32 numpy array with
-    shape (pixels, bins).  The function returns (W, H, report).  W and H are the numpy factors,
+def _fit(T, rank, device="cpu", mode="auto", chunk_pixels=None, max_steps=1000, rel_tol=1e-8, max_passes=5,
+         warmup_pixels=16384, compile_mode="auto", report=None, weights=None):
+    """This function fits the transmission T at the given rank.  T is a float32 numpy array or
+    tensor with shape (pixels, bins).  A tensor on the solve's device is used without a copy.
+    The function returns (W, H, report).  W and H are the numpy factors,
     and ``report`` is a dict that describes what the fit did.
 
-    The argument ``spectra`` is 'mle', 'unconstrained', or 'support'.  The value 'support' needs
-    the dose.  The argument ``penalty`` is the penalty per component of the support selection.
-    It is either 'auto' or a multiple of log K.  The function fills ``report`` in place.  As a
-    result, the caller has the memory plan even when the solve fails.
+    The function fills ``report`` in place.  As a result, the caller has the memory plan even
+    when the solve fails.  The argument ``weights`` is None or a numpy array with one weight per
+    bin, such as the open beam count of each bin divided by its mean.  Each entry's loss is then
+    multiplied by the weight of its bin.  The reported losses are the weighted losses.
     """
+    from ._loss import _weights_tensor
     from ._streaming import _stream_factorization
     from .factorization import _nnal_factorization
-    from .spectra import _support_selected_spectra, _unconstrained_spectra
-    if spectra not in SPECTRA:
-        raise ValueError(f"spectra must be one of {SPECTRA}, got {spectra!r}")
-    if spectra == "support" and dose is None:
-        raise ValueError("support selection needs the dose (open-beam counts per pixel and bin)")
     P, K = T.shape
-    mode, chunk, warmup, note = _plan(P, K, device, spectra, mode, chunk_pixels, compile_mode, warmup_pixels)
+    mode, chunk, warmup, note = _plan(P, K, device, "mle", mode, chunk_pixels, compile_mode, warmup_pixels,
+                                      resident_bytes=_resident_bytes(T, device))
     rep = {} if report is None else report
-    rep.update(mode=mode, memory_plan=note, spectra=spectra)
+    rep.update(mode=mode, memory_plan=note)
     if mode == "stream":
         rep["chunk_pixels"] = chunk
         if str(device).startswith("cuda"):           # Each chunk and the next one are held as pinned host copies.
-            from .loading import _check_host_memory
             _check_host_memory(2 * min(chunk, P) * K * T.dtype.itemsize, "the stream's pinned chunk copies")
     t0 = time.perf_counter()
     stats = {}
+    wd = _weights_tensor(weights, device)
     if mode == "full":
-        Td = torch.from_numpy(T).to(device)
-        W, H, steps = _nnal_factorization(Td, rank, max_steps=max_steps, rel_tol=rel_tol, compile_mode=compile_mode)
+        Td = _rows(T, 0, P).to(device)
+        W, H, steps = _nnal_factorization(Td, rank, max_steps=max_steps, rel_tol=rel_tol, compile_mode=compile_mode,
+                                          weights=wd)
         rep["steps"] = int(steps)
     else:
-        chunks = [torch.from_numpy(T[i:i + chunk]) for i in range(0, P, chunk)]
-        support = (dict(dose=dose, penalty=penalty, wald_screen=wald_screen)
-                   if spectra == "support" else None)
+        chunks = [_rows(T, i, i + chunk) for i in range(0, P, chunk)]
         W_chunks, H, passes = _stream_factorization(chunks, rank, max_passes=max_passes, rel_tol=rel_tol,
                                                     warmup_pixels=warmup, device=device,
                                                     verbose=int(log.isEnabledFor(logging.DEBUG)), stats=stats,
-                                                    nonneg_W=(spectra != "unconstrained"), support_selection=support,
                                                     compile_mode="on" if compile_mode == "on" else "off",
-                                                    chunk_sizes=[c.shape[0] for c in chunks])
+                                                    chunk_sizes=[c.shape[0] for c in chunks], weights=wd)
         W = torch.cat(W_chunks)
         rep.update(passes=int(passes), loss_per_pass=stats.get("loss"), kkt_per_pass=stats.get("kkt"))
         Td = None
@@ -223,37 +249,17 @@ def _fit(T, rank, spectra="mle", dose=None, penalty="auto", wald_screen=0.0, dev
         torch.cuda.synchronize(device)
     rep["solve_seconds"] = round(time.perf_counter() - t0, 2)
     if mode == "full":
-        rep["loss_mle"] = _loss(W, H, T, device)
-    # Otherwise, the loss of the last pass is at the final W and H.  With unconstrained W, this
-    # loss is not the MLE loss.
-    else:
-        rep["loss_mle"] = stats["loss"][-1] if spectra != "unconstrained" else None
+        rep["loss_mle"] = _loss(W, H, T, device, weights)
+    else:                                            # The loss of the last pass is at the final W and H.
+        rep["loss_mle"] = stats["loss"][-1]
     steps_text = f"{rep['steps']} steps" if "steps" in rep else f"{rep['passes']} polish passes"
     log.info("factorization: %s, %s in %.1f s, loss %s", mode, steps_text, rep["solve_seconds"],
-             "n/a" if rep["loss_mle"] is None else f"{rep['loss_mle']:.6g}")
+             f"{rep['loss_mle']:.6g}")
     if mode == "full":
         rep["mle_hit_max_steps"] = rep["steps"] >= max_steps
         if rep["mle_hit_max_steps"] and rel_tol > 0:
             log.warning("the maximum-likelihood fit stopped at max_steps (%d) before its rel_tol stop", max_steps)
-    if spectra == "unconstrained" and mode == "full":
-        t1 = time.perf_counter()
-        W, H, st = _unconstrained_spectra(Td, W, H, compile_mode=compile_mode)
-        rep.update(unconstrained_steps=int(st), unconstrained_seconds=round(time.perf_counter() - t1, 2))
-    elif spectra == "support" and mode == "full":
-        t1 = time.perf_counter()
-        W, H, S, st = _support_selected_spectra(Td, W, H, dose, penalty=penalty, wald_screen=wald_screen,
-                                                compile_mode=compile_mode)
-        rep.update(support_steps=int(st), support_seconds=round(time.perf_counter() - t1, 2),
-                   mean_support_size=S.sum(1).double().mean().item())
-    elif spectra == "support":
-        S = torch.cat(stats["support_chunks"])
-        rep.update(mean_support_size=S.sum(1).double().mean().item(), support_refit_passes=int(stats["refit_passes"]),
-                   loss_per_pass_refit=stats.get("loss_refit"))
-    rep["loss_final"] = rep["loss_mle"] if spectra == "mle" else _loss(W, H, T, device)
-    if spectra != "mle":
-        support_text = (f", mean {rep['mean_support_size']:.2f} materials per pixel" if "mean_support_size" in rep
-                        else "")
-        log.info("%s spectra%s: loss %.6g", spectra, support_text, rep["loss_final"])
+    rep["loss_final"] = rep["loss_mle"]
     # These checks apply to the returned factors in every mode.
     _report_zero_counts(rep, W, H, Td if mode == "full" else T, device, P if mode == "full" else chunk)
     if not (bool(torch.isfinite(W).all()) and bool(torch.isfinite(H).all())):
