@@ -12,9 +12,6 @@ from hsnt_basis import material_basis
 ROWS, COLS, K, R, DOSE = 12, 10, 40, 2, 50.0
 
 
-pytestmark = pytest.mark.usefixtures("one_torch_thread")
-
-
 def _truth(seed=0):
     rng = np.random.default_rng(seed)
     H = rng.uniform(0.05, 0.8, size=(R, K))

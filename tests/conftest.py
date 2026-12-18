@@ -11,15 +11,16 @@ if torch.cuda.is_available():
     torch.zeros(1, device="cuda")
 
 
-@pytest.fixture(scope="module")
-def one_torch_thread():
-    """This fixture sets torch to one intra-op thread for the tests of a module.  Use it in a module whose tests
-    run many small CPU operations.  Without it, each parallel test worker starts one thread per core, and the
-    workers then compete for the cores."""
-    n = torch.get_num_threads()
-    torch.set_num_threads(1)
-    yield
-    torch.set_num_threads(n)
+@pytest.fixture(autouse=True, scope="session")
+def limit_torch_threads_per_worker(request):
+    """This fixture divides the CPU cores among the parallel test workers of pytest-xdist.  Each worker sets
+    torch's intra-op thread count to torch's default count divided by the number of workers.  Without this limit,
+    each worker starts one thread per core, and the workers then compete for the cores.  A run without parallel
+    workers keeps torch's default count."""
+    worker_input = getattr(request.config, "workerinput", None)
+    if worker_input is not None:
+        n_threads = torch.get_num_threads() // worker_input["workercount"]
+        torch.set_num_threads(max(1, n_threads))
 
 
 def available_devices():

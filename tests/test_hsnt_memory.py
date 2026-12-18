@@ -5,16 +5,12 @@ tests run on the CPU and describe a GPU of any size.
 """
 from types import SimpleNamespace
 
-import pytest
 import torch
 
 import mbirtorch.kernel_availability as kernel_availability
 from mbirtorch.hsnt._fit import _plan
 
 GiB = 2 ** 30
-
-
-pytestmark = pytest.mark.usefixtures("one_torch_thread")
 
 
 def _fake_cuda(monkeypatch, total, free, allocated=0.0, unused=0.0, releases=True, triton=True):

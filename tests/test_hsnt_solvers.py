@@ -19,9 +19,6 @@ from mbirtorch.hsnt.rank import estimate_rank
 from hsnt_basis import material_basis
 
 
-pytestmark = pytest.mark.usefixtures("one_torch_thread")
-
-
 @pytest.fixture
 def dev(device):
     if device == "mps":
