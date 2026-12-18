@@ -81,9 +81,6 @@ def test_the_rank_estimate_uses_the_open_beam(data):
     T, _ = data
     rank, _, detail = _estimate_rank(T.reshape(-1, K), (1, N, N), "cpu", 4, weights=OPEN_BEAM / OPEN_BEAM.mean())
     assert rank == R and detail["full"]["effective_dose"] == pytest.approx(OPEN_BEAM.mean(), rel=0.2)
-    from mbirtorch.hsnt.rank import estimate_rank
-    public = estimate_rank(T, "transmission", 4, device="cpu", open_beam_per_bin=OPEN_BEAM)
-    assert public[0] == rank and public[2]["gains"] == detail["gains"]
     assert hsnt.dehydrate(T, "transmission", open_beam_per_bin=OPEN_BEAM, max_num_est_materials=4,
                           verbose=0)[1].shape == (R, K)
 

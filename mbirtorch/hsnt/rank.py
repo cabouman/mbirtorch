@@ -142,49 +142,25 @@ def _subsample(T, n):
     return np.ascontiguousarray(T if rows is None else T[rows], dtype=np.float32)
 
 
-def estimate_rank(data, dataset_input_type, max_rank=6, device=None, pool="auto", verbose=0,
-                  open_beam_per_bin=None):
-    """This function estimates the number of spectral components in a hyperspectral dataset.
-    The spectral axis of the data is always the last axis.
+def _estimate_rank(T, spatial_shape=None, device=None, max_rank=6, subsample=16384, pool="auto", verbose=0,
+                   weights=None):
+    """This function estimates the number of spectral components of a transmission array ``T``
+    with shape (pixels, bins).  ``dehydrate`` calls it when ``num_materials`` is not given.
 
     The function fits the data with ranks 1 to ``max_rank`` in turn.  It keeps adding components
     while the gain in log-likelihood of each new component is well above the gain expected from
-    noise.  The data may have the image axes (views, rows, cols) or (rows, cols) before the
-    spectral axis.  In that case, the function also runs the test on blocks of averaged pixels,
-    and it returns the larger of the two ranks.
+    noise.  When ``spatial_shape`` gives the image axes (views, rows, cols) of the pixels, the
+    function also runs the test on blocks of averaged pixels, and it returns the larger of the
+    two ranks.
 
-    Args:
-        data (numpy.ndarray or torch.Tensor): The data, with the spectral axis last.
-        dataset_input_type (str): The quantity that ``data`` holds, either 'attenuation' or
-            'transmission'.  This argument has no default.
-        max_rank (int, optional): The largest rank tested.  Defaults to 6.
-        device (str, optional): The torch device.  Defaults to None, which selects CUDA if it is
-            available and the CPU otherwise.
-        pool (str or int, optional): The width in pixels of the blocks that are averaged.  The
-            value 'auto' chooses the width from the estimated counts per bin, and 0 turns
-            averaging off.  Defaults to 'auto'.
-        verbose (int, optional): If 1, the function prints the gains and the chosen rank of each
-            test.  Defaults to 0.
-        open_beam_per_bin (numpy.ndarray or torch.Tensor, optional): The open beam counts in each
-            spectral bin, used to weight the bins as in :func:`~mbirtorch.hsnt.dehydrate`.
-            Its shape is (bins,).  Defaults to None, which weights every bin equally.
+    The argument ``pool`` is the width in pixels of the blocks that are averaged.  The value
+    'auto' chooses the width from the estimated counts per bin, and 0 turns averaging off.  The
+    argument ``subsample`` is the most pixels that each test uses.  The argument ``weights`` is
+    None or a numpy array with the weight of each bin, as in ``_fit._fit``.  If ``verbose`` is 1,
+    the function prints the gains and the chosen rank of each test.
 
-    Returns:
-        (rank, note, detail): The estimated rank, a one-line note that says how the rank was
-            chosen, and a dict with the details of each test.
-    """
-    from .denoise import _bin_weights, _spatial_shape, _to_transmission
-    T, shape = _to_transmission(data, dataset_input_type)
-    return _estimate_rank(T, _spatial_shape(shape[:-1]), device, max_rank, pool=pool, verbose=verbose,
-                          weights=_bin_weights(open_beam_per_bin, shape[-1]))
-
-
-def _estimate_rank(T, spatial_shape=None, device=None, max_rank=6, subsample=16384, pool="auto", verbose=0,
-                   weights=None):
-    """This function performs :func:`estimate_rank` on a transmission ratio with shape
-    (pixels, bins).  The argument ``subsample`` is the most pixels that each test uses.  The
-    argument ``weights`` is None or a numpy array with the weight of each bin, as in
-    ``_fit._fit``."""
+    The function returns (rank, note, detail): the estimated rank, a one-line note that says how
+    the rank was chosen, and a dict with the details of each test."""
     device = _default_device(device)
     wd = _weights_tensor(weights, device)
     T = T.detach() if torch.is_tensor(T) else np.asarray(T)
@@ -220,8 +196,8 @@ def _estimate_rank(T, spatial_shape=None, device=None, max_rank=6, subsample=163
         parts.append(f"pooled {block}x{block} ({d_pool['pixels']:,} pixels) gave {rank_pool}")
     decisive = detail.get("pooled") or d_full
     if rank == max_rank or not decisive["noise_tail"]:
-        warnings.warn(f"the largest ranks tried still gain more than noise does; the rank may exceed max_rank "
-                      f"{max_rank}, raise max_rank")
+        warnings.warn(f"the largest numbers of materials tried still gain more than noise does; the number of "
+                      f"materials may exceed max_num_est_materials = {max_rank}, raise max_num_est_materials")
     note = f"rank {rank} estimated by likelihood-ratio tests ({'; '.join(parts)})"
     detail.update(gains=decisive["gains"], effective_dose=d_full["effective_dose"], threshold=decisive["threshold"])
     return rank, note, detail
