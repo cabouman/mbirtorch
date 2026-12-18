@@ -21,11 +21,18 @@ FORWARD_TOLERANCE = 0.005
 FDK_TOLERANCE = 0.005
 # The rays used in the forward test pass at least this far inside the edge of the cylinder.
 EDGE_MARGIN = 6.0
+# The largest allowed relative difference between the forward projection error in the outer rows
+# and in the middle rows of the same channels.
+ROW_TOLERANCE = 0.0005
+# The detector for the row test has this many rows, so that its rays have large elevation angles.
+TALL_NUM_ROWS = 96
+# The row test uses the rays whose channel coordinate is at least this far from the center.
+OUTER_CHANNEL_DISTANCE = 55.0
 
 
-def make_model(use_curved_detector, any_device):
-    angles = np.linspace(0, 2 * np.pi, SINOGRAM_SHAPE[0], endpoint=False).astype(np.float32)
-    model = mbirtorch.ConeBeamModel(SINOGRAM_SHAPE, angles,
+def make_model(use_curved_detector, any_device, sinogram_shape=SINOGRAM_SHAPE):
+    angles = np.linspace(0, 2 * np.pi, sinogram_shape[0], endpoint=False).astype(np.float32)
+    model = mbirtorch.ConeBeamModel(sinogram_shape, angles,
                                     source_detector_dist=SOURCE_DETECTOR_DIST,
                                     source_iso_dist=SOURCE_ISO_DIST,
                                     use_curved_detector=use_curved_detector)
@@ -35,10 +42,10 @@ def make_model(use_curved_detector, any_device):
     return model
 
 
-def cylinder_view(radius, use_curved_detector):
+def cylinder_view(radius, use_curved_detector, sinogram_shape=SINOGRAM_SHAPE):
     """Return the exact line integrals of the cylinder for one view, and the distance of each
     ray from the rotation axis.  Both arrays have shape (rows, channels)."""
-    _, num_rows, num_channels = SINOGRAM_SHAPE
+    _, num_rows, num_channels = sinogram_shape
     u = (np.arange(num_channels) - (num_channels - 1) / 2) * DELTA_DET
     v = (np.arange(num_rows) - (num_rows - 1) / 2) * DELTA_DET
     v_grid, u_grid = np.meshgrid(v, u, indexing='ij')
@@ -75,6 +82,33 @@ def test_forward_projection_matches_exact_line_integrals(use_curved_detector, an
     print(f'curved={use_curved_detector}: forward / exact from {ratio.min():.4f} '
           f'to {ratio.max():.4f}')
     assert np.max(np.abs(ratio - 1)) < FORWARD_TOLERANCE
+
+
+@pytest.mark.parametrize('use_curved_detector', [False, True])
+def test_forward_projection_error_is_the_same_in_every_row(use_curved_detector, any_device):
+    """The elevation angle of a ray depends on its row and on its channel.  This test compares
+    the outer rows with the middle rows of the same channels, far from the center channel."""
+    sinogram_shape = (SINOGRAM_SHAPE[0], TALL_NUM_ROWS, SINOGRAM_SHAPE[2])
+    model = make_model(use_curved_detector, any_device, sinogram_shape)
+    num_rows, num_cols, num_slices = (int(n) for n in model.get_params('recon_shape'))
+    radius = 40.0
+    y = (np.arange(num_rows) - (num_rows - 1) / 2) * DELTA_VOXEL
+    x = (np.arange(num_cols) - (num_cols - 1) / 2) * DELTA_VOXEL
+    disk = (x[None, :] ** 2 + y[:, None] ** 2 <= radius ** 2).astype(np.float32)
+    image = np.repeat(disk[:, :, None], num_slices, axis=2)
+
+    projection = np.asarray(model.forward_project(image)).mean(axis=0)
+    exact, distance = cylinder_view(radius, use_curved_detector, sinogram_shape)
+    u = (np.arange(sinogram_shape[2]) - (sinogram_shape[2] - 1) / 2) * DELTA_DET
+    channels = (np.abs(u) >= OUTER_CHANNEL_DISTANCE) & (distance[0] <= radius - EDGE_MARGIN)
+    assert channels.sum() >= 4
+    ratio = projection[:, channels] / exact[:, channels]
+    # The rows of the outer quarters see rays that leave the volume through its top or bottom.
+    quarter = TALL_NUM_ROWS // 4
+    middle = ratio[TALL_NUM_ROWS // 2 - 2:TALL_NUM_ROWS // 2 + 2].mean()
+    outer = np.concatenate([ratio[quarter:quarter + 4], ratio[-quarter - 4:-quarter]]).mean()
+    print(f'curved={use_curved_detector}: outer rows / middle rows = {outer / middle:.5f}')
+    assert abs(outer / middle - 1) < ROW_TOLERANCE
 
 
 @pytest.mark.parametrize('use_curved_detector', [False, True])
