@@ -124,7 +124,9 @@ def _cone_back_kernel(n_p_ptr, centers_ptr, w_p_c_ptr, weight_scale_ptr,
 
     acc = tl.zeros((BLOCK_P, BLOCK_L), dtype=tl.float32)
     for v in range(num_views):
-        pix_base = v.to(tl.int64) * num_pixels + p_offs
+        # These indices fit in int32, because the memory limit of one batch of views keeps
+        # each array well below 2**31 values.
+        pix_base = v * num_pixels + p_offs
         n_p = tl.load(n_p_ptr + pix_base, mask=p_mask, other=0.0)
         centers = tl.load(centers_ptr + pix_base, mask=p_mask, other=0)
         w_p_c = tl.load(w_p_c_ptr + pix_base, mask=p_mask, other=0.0)
@@ -149,7 +151,7 @@ def _cone_back_kernel(n_p_ptr, centers_ptr, w_p_c_ptr, weight_scale_ptr,
         v_det = elevation_mag[:, None] * (z_at_k[None, :] + z_offset)
         inv_cos_phi = _tl_sqrt(1.0 + (v_det * inv_sdd) * (v_det * inv_sdd))
         l_max_r = tl.minimum(w_p_r, 1.0)[:, None]
-        sino_view_ptr = sino_ptr + v.to(tl.int64) * sino_view_stride
+        sino_view_ptr = sino_ptr + v * sino_view_stride
 
         for tr in _tap_range(-DET_ROW_RADIUS, DET_ROW_RADIUS + 1):
             w_row = tl.maximum((w_p_r[:, None] + 1.0) / 2.0 - _tl_abs(m_dist - tr), 0.0)
@@ -173,7 +175,7 @@ def _cone_back_kernel(n_p_ptr, centers_ptr, w_p_c_ptr, weight_scale_ptr,
                 n_chan = tl.minimum(tl.maximum(n_tap, 0), num_channels - 1)
                 # The views have the channel axis before the row axis.  The row axis is
                 # contiguous, so each tile reads nearly consecutive addresses.
-                chan_ptr = sino_view_ptr + n_chan.to(tl.int64) * row_stride
+                chan_ptr = sino_view_ptr + n_chan * row_stride
                 vals = tl.load((chan_ptr[:, None] + center_row) + (FIRST_ROW + tr),
                                mask=tile_mask, other=0.0)
                 row_vals = row_vals + w_chan[:, None] * vals
