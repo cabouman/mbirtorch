@@ -398,7 +398,7 @@ def _cone_forward_kernel(n_p_ptr, centers_ptr, w_p_c_ptr, weight_scale_ptr,
                          VOX_SLICE_RADIUS: tl.constexpr,
                          BLOCK_P: tl.constexpr, BLOCK_R: tl.constexpr):
     """This function is the Triton forward projection kernel.  Each Triton program computes
-    one block of pixels, one block of detector rows, and one view.
+    one block of pixels and one view.  It computes all detector rows, ``BLOCK_R`` at a time.
 
         out[v, c, m] += sum over pixels p, channel taps tc, slice taps tk of
                         Wchan[v, p, tc] * Wslice[v, p, m, tk] / cos_phi
@@ -410,11 +410,8 @@ def _cone_forward_kernel(n_p_ptr, centers_ptr, w_p_c_ptr, weight_scale_ptr,
     beyond ``num_pixels``, and the wrapper removes the padded rows.
     """
     p_offs = tl.program_id(0) * BLOCK_P + tl.arange(0, BLOCK_P)     # (BLOCK_P,)
-    r_offs = tl.program_id(1) * BLOCK_R + tl.arange(0, BLOCK_R)     # (BLOCK_R,)
-    v = tl.program_id(2)
+    v = tl.program_id(1)
     p_mask = p_offs < num_pixels
-    r_mask = r_offs < num_rows
-    tile_mask = p_mask[:, None] & r_mask[None, :]
 
     # These indices fit in int32, because the memory limit of one batch of views keeps
     # each array well below 2**31 values.
@@ -430,17 +427,8 @@ def _cone_forward_kernel(n_p_ptr, centers_ptr, w_p_c_ptr, weight_scale_ptr,
     elevation_mag = tl.load(elevation_mag_ptr + pix_base, mask=p_mask, other=0.0)
     z_offset = tl.load(z_offset_ptr + v)
 
-    # This code maps each detector row to a fractional slice index.
+    # These values are the same for every detector row.
     slope = w_p_r[:, None]                                          # (BLOCK_P, 1)
-    k_m = (r_offs.to(tl.float32)[None, :] - m0[:, None]) * (1.0 / slope)
-    k_center = _tl_floor(k_m + 0.5)                          # Ties carry zero weight.
-    # The center is clamped before the integer conversion, because conversion from float to
-    # int is undefined outside the int32 range.
-    k_center = tl.minimum(tl.maximum(k_center, k_center_lo), k_center_hi)
-    # center_slice is the index of the center slice in ``values``.
-    center_slice = k_center.to(tl.int32) - slice_start
-    # m_p is the offset of the center slice from the row, in units of detector rows.
-    m_p = slope * (k_center - k_m)
     l_max_r = tl.minimum(w_p_r, 1.0)[:, None]
     # The tangent of the elevation angle is elevation_mag * z / source_detector_dist, as in
     # the back kernel.  It is a linear function of the slice index.  tan_center is its value
@@ -448,41 +436,58 @@ def _cone_forward_kernel(n_p_ptr, centers_ptr, w_p_c_ptr, weight_scale_ptr,
     tan_step = (elevation_mag * inv_sdd * delta_voxel_slice)[:, None]
     tan_slice_0 = (elevation_mag * inv_sdd
                    * (z_offset - delta_voxel_slice * slice_center))[:, None]
-    tan_center = tan_slice_0 + tan_step * k_center
     column_ptr = (values_ptr + p_offs.to(tl.int64) * band_len)[:, None]
-
-    det_col = tl.zeros((BLOCK_P, BLOCK_R), dtype=tl.float32)
-    for tk in _tap_range(-VOX_SLICE_RADIUS, VOX_SLICE_RADIUS + 1):
-        w_slice = tl.maximum((slope + 1.0) / 2.0 - _tl_abs(m_p + slope * tk), 0.0)
-        w_slice = tl.minimum(w_slice, l_max_r)
-        # The cone angle factor uses the slice of the tap, not the detector row.
-        tan_phi = tan_center + tan_step * tk
-        inv_cos_phi = _tl_sqrt(1.0 + tan_phi * tan_phi)
-        # A tap outside the slice range reads no value and adds zero.  A negative index is a
-        # large number as an unsigned integer, so one comparison tests both ends of the range.
-        in_band = (center_slice + tk).to(tl.uint32) < band_len
-        vals = tl.load((column_ptr + center_slice) + tk, mask=tile_mask & in_band,
-                       other=0.0)
-        det_col = det_col + w_slice * (vals * inv_cos_phi)
-
-    # This loop adds each channel tap into the output with one atomic add.
     out_view_ptr = out_ptr + v * out_view_stride
-    for tc in _tap_range(0, 2 * DET_CHANNEL_RADIUS + 1):
-        # This is the same trapezoid weight as in the back kernel.  The atomic mask skips
-        # taps outside the detector and taps with zero weight.
-        n_tap = centers + (tc - DET_CHANNEL_RADIUS)
-        w_chan = tl.maximum((w_p_c + 1.0) / 2.0
-                            - _tl_abs(n_p - n_tap.to(tl.float32)), 0.0)
-        w_chan = tl.minimum(w_chan, tl.minimum(w_p_c, 1.0)) * weight_scale
-        n_chan = tl.minimum(tl.maximum(n_tap, 0), num_channels - 1)
-        out_ptrs = (out_view_ptr + n_chan * num_rows)[:, None] + r_offs[None, :]
-        # Relaxed ordering is enough, because no program reads the output while the kernel runs.
-        # The default ordering, acq_rel, also orders each add against the other memory accesses.
-        # Relaxed ordering made this kernel 1.7 times as fast on an H100 under Triton 3.8 and 3.9
-        # (2026-11-27).
-        tl.atomic_add(out_ptrs, w_chan[:, None] * det_col, sem="relaxed",
-                      mask=tile_mask & ((n_tap >= 0) & (n_tap < num_channels)
-                                        & (w_chan > 0.0))[:, None])
+
+    for first_row in range(0, num_rows, BLOCK_R):
+        r_offs = first_row + tl.arange(0, BLOCK_R)                  # (BLOCK_R,)
+        r_mask = r_offs < num_rows
+        tile_mask = p_mask[:, None] & r_mask[None, :]
+
+        # This code maps each detector row to a fractional slice index.
+        k_m = (r_offs.to(tl.float32)[None, :] - m0[:, None]) * (1.0 / slope)
+        k_center = _tl_floor(k_m + 0.5)                          # Ties carry zero weight.
+        # The center is clamped before the integer conversion, because conversion from float to
+        # int is undefined outside the int32 range.
+        k_center = tl.minimum(tl.maximum(k_center, k_center_lo), k_center_hi)
+        # center_slice is the index of the center slice in ``values``.
+        center_slice = k_center.to(tl.int32) - slice_start
+        # m_p is the offset of the center slice from the row, in units of detector rows.
+        m_p = slope * (k_center - k_m)
+        tan_center = tan_slice_0 + tan_step * k_center
+
+        det_col = tl.zeros((BLOCK_P, BLOCK_R), dtype=tl.float32)
+        for tk in _tap_range(-VOX_SLICE_RADIUS, VOX_SLICE_RADIUS + 1):
+            w_slice = tl.maximum((slope + 1.0) / 2.0 - _tl_abs(m_p + slope * tk), 0.0)
+            w_slice = tl.minimum(w_slice, l_max_r)
+            # The cone angle factor uses the slice of the tap, not the detector row.
+            tan_phi = tan_center + tan_step * tk
+            inv_cos_phi = _tl_sqrt(1.0 + tan_phi * tan_phi)
+            # A tap outside the slice range reads no value and adds zero.  A negative index is
+            # a large number as an unsigned integer, so one comparison tests both ends of the
+            # range.
+            in_band = (center_slice + tk).to(tl.uint32) < band_len
+            vals = tl.load((column_ptr + center_slice) + tk, mask=tile_mask & in_band,
+                           other=0.0)
+            det_col = det_col + w_slice * (vals * inv_cos_phi)
+
+        # This loop adds each channel tap into the output with one atomic add.
+        for tc in _tap_range(0, 2 * DET_CHANNEL_RADIUS + 1):
+            # This is the same trapezoid weight as in the back kernel.  The atomic mask skips
+            # taps outside the detector and taps with zero weight.
+            n_tap = centers + (tc - DET_CHANNEL_RADIUS)
+            w_chan = tl.maximum((w_p_c + 1.0) / 2.0
+                                - _tl_abs(n_p - n_tap.to(tl.float32)), 0.0)
+            w_chan = tl.minimum(w_chan, tl.minimum(w_p_c, 1.0)) * weight_scale
+            n_chan = tl.minimum(tl.maximum(n_tap, 0), num_channels - 1)
+            out_ptrs = (out_view_ptr + n_chan * num_rows)[:, None] + r_offs[None, :]
+            # Relaxed ordering is enough, because no program reads the output while the kernel
+            # runs.  The default ordering, acq_rel, also orders each add against the other
+            # memory accesses.  Relaxed ordering made this kernel 1.7 times as fast on an H100
+            # under Triton 3.8 and 3.9 (2026-11-27).
+            tl.atomic_add(out_ptrs, w_chan[:, None] * det_col, sem="relaxed",
+                          mask=tile_mask & ((n_tap >= 0) & (n_tap < num_channels)
+                                            & (w_chan > 0.0))[:, None])
 
 
 @torch.compiler.disable
@@ -534,7 +539,7 @@ def _cone_forward_view_batch_triton(values, pixel_indices, view_params_batch,
 
     block_p = _tile_size(CONE_FWD_BLOCK_P, num_pixels, CONE_FWD_MIN_TILE)
     block_r = _tile_size(CONE_FWD_BLOCK_R, launch_rows, CONE_FWD_MIN_TILE)
-    grid = (-(-num_pixels // block_p), -(-launch_rows // block_r), num_views)
+    grid = (-(-num_pixels // block_p), num_views)
     inv_sdd = (0.0 if math.isinf(float(source_detector_dist))
                else 1.0 / float(source_detector_dist))
     # The kernel clamps the center slice to these bounds.  At the low bound, the highest
