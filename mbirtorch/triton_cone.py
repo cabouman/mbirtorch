@@ -144,21 +144,19 @@ def _cone_back_kernel(n_p_ptr, centers_ptr, w_p_c_ptr, weight_scale_ptr,
         # undefined outside the int32 range.
         m_center = tl.minimum(tl.maximum(m_center, -1.0 - DET_ROW_RADIUS),
                               num_rows_f + DET_ROW_RADIUS)
+        m_dist = m - m_center
+        center_row = m_center.to(tl.int32)
         v_det = elevation_mag[:, None] * (z_at_k[None, :] + z_offset)
         inv_cos_phi = _tl_sqrt(1.0 + (v_det * inv_sdd) * (v_det * inv_sdd))
         l_max_r = tl.minimum(w_p_r, 1.0)[:, None]
         sino_view_ptr = sino_ptr + v.to(tl.int64) * sino_view_stride
 
-        for tr in _tap_range(0, 2 * DET_ROW_RADIUS + 1):
-            m_tap = m_center + (tr - DET_ROW_RADIUS)
-            m_tap_i = m_tap.to(tl.int32)
-            w_row = tl.maximum((w_p_r[:, None] + 1.0) / 2.0
-                               - _tl_abs(m - m_tap), 0.0)
+        for tr in _tap_range(-DET_ROW_RADIUS, DET_ROW_RADIUS + 1):
+            w_row = tl.maximum((w_p_r[:, None] + 1.0) / 2.0 - _tl_abs(m_dist - tr), 0.0)
             # coeff_power must be applied after the cone angle factor.
             w_row = tl.minimum(w_row, l_max_r) * inv_cos_phi
             if COEFF_POWER == 2:
                 w_row = w_row * w_row
-            m_row = m_tap_i + FIRST_ROW
 
             row_vals = tl.zeros((BLOCK_P, BLOCK_L), dtype=tl.float32)
             for tc in _tap_range(0, 2 * DET_CHANNEL_RADIUS + 1):
@@ -176,8 +174,8 @@ def _cone_back_kernel(n_p_ptr, centers_ptr, w_p_c_ptr, weight_scale_ptr,
                 # The views have the channel axis before the row axis.  The row axis is
                 # contiguous, so each tile reads nearly consecutive addresses.
                 chan_ptr = sino_view_ptr + n_chan.to(tl.int64) * row_stride
-                vals = tl.load(chan_ptr[:, None] + m_row, mask=tile_mask,
-                               other=0.0)
+                vals = tl.load((chan_ptr[:, None] + center_row) + (FIRST_ROW + tr),
+                               mask=tile_mask, other=0.0)
                 row_vals = row_vals + w_chan[:, None] * vals
             acc = acc + w_row * row_vals
 
