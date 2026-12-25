@@ -115,7 +115,8 @@ def test_cone_back_kernel_parity(geometry, coeff_power, tol):
 @requires_cuda
 @pytest.mark.parametrize("direction,case", [("back", 5), ("back", 16),
                                             ("forward", ((6, 12, 12), 12)),
-                                            ("forward", ((6, 32, 20), 32))])
+                                            ("forward", ((6, 32, 20), 32)),
+                                            ("forward", ((6, 136, 20), 136))])
 def test_cone_kernel_pads_the_width_argument_to_a_multiple_of_16(direction,
                                                                  case):
     """Each wrapper launches its width argument rounded up to a multiple of 16.
@@ -136,7 +137,8 @@ def test_cone_kernel_pads_the_width_argument_to_a_multiple_of_16(direction,
     volume, which is the case the kernel's address clamps exist for.
 
     Forward: the 12-row detector is rounded up to 16 and the 32-row one is
-    not, so both paths are exercised.
+    not, so both paths are exercised.  The 136-row detector is rounded up to 144,
+    and each program of the kernel computes these rows in two blocks.
     """
     if direction == "back":
         band_slices = case
