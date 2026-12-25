@@ -412,10 +412,11 @@ def _cone_forward_kernel(n_p_ptr, centers_ptr, w_p_c_ptr, weight_scale_ptr,
     runs them at about the same time.  They read nearly the same voxels, so the L2 cache can
     serve many of the reads.
     """
-    p_offs = tl.program_id(0) // VIEW_GROUP * BLOCK_P + tl.arange(0, BLOCK_P)  # (BLOCK_P,)
     v = tl.program_id(1) * VIEW_GROUP + tl.program_id(0) % VIEW_GROUP
-    v_mask = v < num_views
-    p_mask = v_mask & (p_offs < num_pixels)
+    if v >= num_views:                     # The last group can have fewer views.
+        return
+    p_offs = tl.program_id(0) // VIEW_GROUP * BLOCK_P + tl.arange(0, BLOCK_P)  # (BLOCK_P,)
+    p_mask = p_offs < num_pixels
 
     # These indices fit in int32, because the memory limit of one batch of views keeps
     # each array well below 2**31 values.
@@ -429,7 +430,7 @@ def _cone_forward_kernel(n_p_ptr, centers_ptr, w_p_c_ptr, weight_scale_ptr,
     # a NaN in the float to int conversion below.
     w_p_r = tl.load(w_p_r_ptr + pix_base, mask=p_mask, other=1.0)
     elevation_mag = tl.load(elevation_mag_ptr + pix_base, mask=p_mask, other=0.0)
-    z_offset = tl.load(z_offset_ptr + v, mask=v_mask, other=0.0)
+    z_offset = tl.load(z_offset_ptr + v)
 
     # These values are the same for every detector row.
     slope = w_p_r[:, None]                                          # (BLOCK_P, 1)
