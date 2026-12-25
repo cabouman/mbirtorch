@@ -87,10 +87,11 @@ _COMPILED_LAUNCH_KEYS = set()
 def _cone_back_kernel(n_p_ptr, centers_ptr, w_p_c_ptr, weight_scale_ptr,
                       m0_ptr, w_p_r_ptr, elevation_mag_ptr, z_offset_ptr,
                       sino_ptr, out_ptr,
-                      num_views, num_pixels, num_channels, num_rows, band_len,
+                      num_views, num_pixels, num_channels, row_stride, band_len,
                       slice_start, sino_view_stride,
                       delta_voxel_slice, slice_center, inv_sdd, num_rows_f,
                       DET_CHANNEL_RADIUS: tl.constexpr, DET_ROW_RADIUS: tl.constexpr,
+                      ROW_MARGIN: tl.constexpr,
                       COEFF_POWER: tl.constexpr, ACCUMULATE: tl.constexpr,
                       BLOCK_P: tl.constexpr, BLOCK_L: tl.constexpr):
     """This function is the Triton back projection kernel.  Each Triton program computes
@@ -104,6 +105,10 @@ def _cone_back_kernel(n_p_ptr, centers_ptr, w_p_c_ptr, weight_scale_ptr,
     output covers a contiguous range of slices.  ``band_len`` is the number of slices in this
     range, padded by the wrapper.  The kernel masks pixel indices at or beyond ``num_pixels``.
     When ``ACCUMULATE`` is True, the kernel adds its result to the values already in ``out``.
+
+    ``sino_ptr`` points to the views with shape (views, channels, ``row_stride``).  Each
+    channel has ``ROW_MARGIN`` zeros before detector row 0 and after the last row.  A tap
+    outside the detector rows reads one of these zeros, so the kernel does not test the row.
     """
     p_offs = tl.program_id(0) * BLOCK_P + tl.arange(0, BLOCK_P)     # (BLOCK_P,)
     l_offs = tl.program_id(1) * BLOCK_L + tl.arange(0, BLOCK_L)     # (BLOCK_L,)
@@ -133,8 +138,9 @@ def _cone_back_kernel(n_p_ptr, centers_ptr, w_p_c_ptr, weight_scale_ptr,
         # from the tangent of the elevation angle, elevation_mag * z / source_detector_dist.
         m = m0[:, None] + w_p_r[:, None] * k[None, :]        # (BLOCK_P, BLOCK_L)
         m_center = _tl_floor(m + 0.5)                        # Ties carry zero weight.
-        # The center is clamped before the integer conversions in the tap loop, because
-        # conversion from float to int is undefined outside the int32 range.
+        # The center is clamped so that every row tap stays within the rows of the copy.  The
+        # clamp comes before the integer conversion, because conversion from float to int is
+        # undefined outside the int32 range.
         m_center = tl.minimum(tl.maximum(m_center, -1.0 - DET_ROW_RADIUS),
                               num_rows_f + DET_ROW_RADIUS)
         v_det = elevation_mag[:, None] * (z_at_k[None, :] + z_offset)
@@ -149,10 +155,9 @@ def _cone_back_kernel(n_p_ptr, centers_ptr, w_p_c_ptr, weight_scale_ptr,
                                - _tl_abs(m - m_tap), 0.0)
             # coeff_power must be applied after the cone angle factor.
             w_row = tl.minimum(w_row, l_max_r) * inv_cos_phi
-            w_row = tl.where((m_tap_i >= 0) & (m_tap_i < num_rows), w_row, 0.0)
             if COEFF_POWER == 2:
                 w_row = w_row * w_row
-            m_row = tl.minimum(tl.maximum(m_tap_i, 0), num_rows - 1)
+            m_row = m_tap_i + ROW_MARGIN
 
             row_vals = tl.zeros((BLOCK_P, BLOCK_L), dtype=tl.float32)
             for tc in _tap_range(0, 2 * DET_CHANNEL_RADIUS + 1):
@@ -169,7 +174,7 @@ def _cone_back_kernel(n_p_ptr, centers_ptr, w_p_c_ptr, weight_scale_ptr,
                 n_chan = tl.minimum(tl.maximum(n_tap, 0), num_channels - 1)
                 # The views have the channel axis before the row axis.  The row axis is
                 # contiguous, so each tile reads nearly consecutive addresses.
-                chan_ptr = sino_view_ptr + n_chan.to(tl.int64) * num_rows
+                chan_ptr = sino_view_ptr + n_chan.to(tl.int64) * row_stride
                 vals = tl.load(chan_ptr[:, None] + m_row, mask=tile_mask,
                                other=0.0)
                 row_vals = row_vals + w_chan[:, None] * vals
@@ -192,6 +197,32 @@ def _tile_size(cap, extent, min_tile):
     than ``min_tile``.
     """
     return max(int(min_tile), min(int(cap), _next_pow2(extent)))
+
+
+def _row_margin(det_row_radius):
+    """This function returns the number of zeros before the first and after the last detector
+    row in the sinogram copy of the cone back kernel.
+
+    The kernel keeps the center row at most ``det_row_radius`` + 1 rows outside the detector.
+    It reads ``det_row_radius`` rows on each side of the center row.
+    """
+    return 2 * int(det_row_radius) + 1
+
+
+def _channels_first_copy(sino_batch, row_margin):
+    """This function returns a copy of the views for the cone back kernel.
+
+    The copy has shape (views, channels, rows + 2 * ``row_margin``).  The channel axis is
+    before the row axis, so each tile of the kernel reads contiguous memory.  Each channel has
+    ``row_margin`` zeros before its first row and after its last row.
+    """
+    num_views, num_rows, num_channels = sino_batch.shape
+    copy = torch.empty((num_views, num_channels, num_rows + 2 * row_margin),
+                       dtype=sino_batch.dtype, device=sino_batch.device)
+    copy[:, :, :row_margin] = 0
+    copy[:, :, row_margin:row_margin + num_rows] = sino_batch.permute(0, 2, 1)
+    copy[:, :, row_margin + num_rows:] = 0
+    return copy
 
 
 def _padded_accumulator(accumulate_into, num_pixels, band_len, launch_band, device):
@@ -270,9 +301,8 @@ def _cone_back_view_batch_triton(sino_batch, pixel_indices, view_params_batch,
     # The kernel runs on a slice count rounded up to a multiple of 16.  Every
     # slice count passed to the kernel uses this value.
     launch_band = padded_kernel_width(band_len)
-    # This copy puts the channel axis before the row axis, so each tile reads contiguous
-    # memory.  The copy is not padded, because the kernel clamps every sinogram index.
-    sino_t = sino_batch.permute(0, 2, 1).contiguous()
+    row_margin = _row_margin(det_row_radius)
+    sino_t = _channels_first_copy(sino_batch, row_margin)
     contract = [t.contiguous() for t in (n_p, centers, w_p_c, weight_scale,
                                          m0, w_p_r, elevation_mag, z_offset)]
     target = (None if accumulate_into is None else _padded_accumulator(
@@ -297,12 +327,13 @@ def _cone_back_view_batch_triton(sino_batch, pixel_indices, view_params_batch,
         _cone_back_kernel[grid](
             *contract, sino_t, out,
             int(num_views), int(num_pixels), int(num_channels),
-            int(num_rows_r), launch_band, int(slice_start),
-            int(num_channels) * int(num_rows_r),
+            sino_t.shape[2], launch_band, int(slice_start),
+            int(num_channels) * sino_t.shape[2],
             float(delta_voxel_slice), (int(num_slices) - 1) / 2.0, inv_sdd,
             float(num_rows_r),
             DET_CHANNEL_RADIUS=int(det_channel_radius),
-            DET_ROW_RADIUS=int(det_row_radius), COEFF_POWER=int(coeff_power),
+            DET_ROW_RADIUS=int(det_row_radius), ROW_MARGIN=row_margin,
+            COEFF_POWER=int(coeff_power),
             ACCUMULATE=target is not None,
             BLOCK_P=block_p, BLOCK_L=block_l,
             num_warps=CONE_BACK_NUM_WARPS, num_stages=CONE_BACK_NUM_STAGES)
@@ -330,7 +361,8 @@ def _cone_back_view_batch_cost(num_pixels, num_band_rows, args):
     view uses 48 bytes per pixel for geometry arrays.  Each view also uses a copy of its
     sinogram plane with the channel axis first.
     """
-    plane_bytes = 4 * int(args['num_channels']) * int(num_band_rows)
+    num_copy_rows = int(num_band_rows) + 2 * _row_margin(args['det_row_radius'])
+    plane_bytes = 4 * int(args['num_channels']) * num_copy_rows
     return 48 * int(num_pixels) + plane_bytes, CONE_BACK_VIEW_CHUNK
 
 
