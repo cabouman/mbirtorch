@@ -298,6 +298,24 @@ def test_cone_forward_kernel_pixel_padding(num_pixels):
 
 
 @requires_cuda
+@pytest.mark.parametrize("slice_start,num_slices", [(5, 1), (4, 3)])
+def test_cone_forward_kernel_slice_range(slice_start, num_slices):
+    # The detector rows extend past the slice range at both ends.  The kernel reads no voxel
+    # outside the range, so the first and the last row must be exactly zero.
+    model = _cone_model()
+    _, pixel_indices, view_params, args = _body_inputs(model)
+    values = _voxel_values(model, pixel_indices, num_cols=num_slices)
+    reference = _cone_forward_view_batch(values, pixel_indices, view_params,
+                                         slice_start=slice_start, **args)
+    kernel_out = _cone_forward_view_batch_triton(values, pixel_indices,
+                                                 view_params,
+                                                 slice_start=slice_start, **args)
+    assert not bool(reference[:, [0, -1]].any())
+    assert not bool(kernel_out[:, [0, -1]].any())
+    assert _rel_max(kernel_out, reference) <= 1e-5
+
+
+@requires_cuda
 @pytest.mark.parametrize("geometry", ["cone", "parallel"])
 def test_back_kernel_adds_into_its_output_bit_for_bit(geometry, monkeypatch):
     # The back kernel adds each view batch into the running sum.  The result must equal the
