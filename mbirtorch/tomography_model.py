@@ -2648,6 +2648,8 @@ class TomographyModel(ParameterHandler):
             fm_hessian = self.compute_hessian_diagonal(weights=hess_weights,
                                                        output_sharded=True,
                                                        indices=hess_indices)
+            # An unweighted run needs its array of ones only for the Hessian diagonal.
+            hess_weights = None
         else:
             self.logger.info('Using precomputed Hessian diagonal')
             fm_hessian = self._shard_recon(fm_hessian)

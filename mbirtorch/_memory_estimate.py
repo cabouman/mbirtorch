@@ -622,21 +622,14 @@ def estimate_peak_device_bytes(plan):
 
     # There is at most one weights array with the shape of the sinogram.  A supplied array is
     # held from the direct reconstruction onward.  An unweighted run builds an array of ones
-    # in the Hessian step and holds no weights before that step.
-    weights_held = plan.weights_supplied or not plan.fm_hessian_supplied
-
-    def weights_term(i):
-        """This function returns the bytes of the weights from the Hessian step onward."""
-        return sino_dev(i) if weights_held else 0
-
+    # in the Hessian step and releases it at the end of that step.
     def supplied_weights_term(i):
-        """This function returns the bytes of the weights in the steps before the Hessian
-        step builds its own array."""
+        """This function returns the bytes of the weights that the caller supplies."""
         return sino_dev(i) if plan.weights_supplied else 0
 
     persistent = {
         'error sinogram': per_dev(sino_dev),
-        'weights': per_dev(weights_term),
+        'weights': per_dev(supplied_weights_term),
         'flat recon': per_dev(recon_dev),
         'hessian diagonal': per_dev(recon_dev),
     }
@@ -955,7 +948,7 @@ def estimate_peak_device_bytes(plan):
                   else plan.num_pixels_grid)
         hessian_held_arrays = [
             ('error sinogram', per_dev(sino_dev)),
-            ('hessian weights', per_dev(weights_term)),
+            ('hessian weights', per_dev(sino_dev)),
             ('init recon', per_dev(recon_dev)),
         ]
         phases.extend(back_phases('hessian diagonal', hessian_held_arrays,
@@ -965,7 +958,7 @@ def estimate_peak_device_bytes(plan):
             # this reason, it is a separate step from the back projection loop.
             scatter_terms = [
                 ('error sinogram', per_dev(sino_dev)),
-                ('hessian weights', per_dev(weights_term)),
+                ('hessian weights', per_dev(sino_dev)),
                 ('init recon', per_dev(recon_dev)),
                 ('hessian cylinders', per_dev(lambda i: cyl(i, p_hess))),
                 ('hessian scatter volume', per_dev(recon_dev)),
