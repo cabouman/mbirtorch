@@ -77,6 +77,8 @@ CONE_FWD_NUM_WARPS = 8
 CONE_FWD_NUM_STAGES = 1
 CONE_FWD_MIN_TILE = 8
 CONE_FWD_VIEW_CHUNK = 128
+# The programs that compute the same pixels in this many views have consecutive numbers.
+CONE_FWD_VIEW_GROUP = 4
 
 # This set holds the launch keys whose triton compilation has finished in this process.
 # A key starts with the kernel name and holds the integer arguments and the constexprs.
@@ -386,12 +388,12 @@ _cone_back_view_batch_triton._view_peak_bytes = _cone_back_view_peak_bytes
 def _cone_forward_kernel(n_p_ptr, centers_ptr, w_p_c_ptr, weight_scale_ptr,
                          m0_ptr, w_p_r_ptr, elevation_mag_ptr, z_offset_ptr,
                          values_ptr, out_ptr,
-                         num_pixels, num_channels, num_rows, row_stride, band_len,
+                         num_views, num_pixels, num_channels, num_rows, row_stride, band_len,
                          slice_start, out_view_stride,
                          delta_voxel_slice, slice_center, inv_sdd,
                          k_center_lo, k_center_hi,
                          DET_CHANNEL_RADIUS: tl.constexpr,
-                         VOX_SLICE_RADIUS: tl.constexpr,
+                         VOX_SLICE_RADIUS: tl.constexpr, VIEW_GROUP: tl.constexpr,
                          BLOCK_P: tl.constexpr, BLOCK_R: tl.constexpr):
     """This function is the Triton forward projection kernel.  Each Triton program computes
     one block of pixels and one view.  It computes all detector rows, ``BLOCK_R`` at a time.
@@ -405,10 +407,15 @@ def _cone_forward_kernel(n_p_ptr, centers_ptr, w_p_c_ptr, weight_scale_ptr,
     ``row_stride`` is the distance between two channels in memory.  ``num_rows`` is the row count
     padded by the wrapper.  The kernel masks pixel indices at or beyond ``num_pixels``, and the
     wrapper removes the padded rows.
+
+    ``VIEW_GROUP`` consecutive programs compute the same pixels in different views.  The GPU
+    runs them at about the same time.  They read nearly the same voxels, so the L2 cache can
+    serve many of the reads.
     """
-    p_offs = tl.program_id(0) * BLOCK_P + tl.arange(0, BLOCK_P)     # (BLOCK_P,)
-    v = tl.program_id(1)
-    p_mask = p_offs < num_pixels
+    p_offs = tl.program_id(0) // VIEW_GROUP * BLOCK_P + tl.arange(0, BLOCK_P)  # (BLOCK_P,)
+    v = tl.program_id(1) * VIEW_GROUP + tl.program_id(0) % VIEW_GROUP
+    v_mask = v < num_views
+    p_mask = v_mask & (p_offs < num_pixels)
 
     # These indices fit in int32, because the memory limit of one batch of views keeps
     # each array well below 2**31 values.
@@ -422,7 +429,7 @@ def _cone_forward_kernel(n_p_ptr, centers_ptr, w_p_c_ptr, weight_scale_ptr,
     # a NaN in the float to int conversion below.
     w_p_r = tl.load(w_p_r_ptr + pix_base, mask=p_mask, other=1.0)
     elevation_mag = tl.load(elevation_mag_ptr + pix_base, mask=p_mask, other=0.0)
-    z_offset = tl.load(z_offset_ptr + v)
+    z_offset = tl.load(z_offset_ptr + v, mask=v_mask, other=0.0)
 
     # These values are the same for every detector row.
     slope = w_p_r[:, None]                                          # (BLOCK_P, 1)
@@ -546,7 +553,8 @@ def _cone_forward_view_batch_triton(values, pixel_indices, view_params_batch,
 
     block_p = _tile_size(CONE_FWD_BLOCK_P, num_pixels, CONE_FWD_MIN_TILE)
     block_r = _tile_size(CONE_FWD_BLOCK_R, launch_rows, CONE_FWD_MIN_TILE)
-    grid = (-(-num_pixels // block_p), num_views)
+    grid = (-(-num_pixels // block_p) * CONE_FWD_VIEW_GROUP,
+            -(-num_views // CONE_FWD_VIEW_GROUP))
     inv_sdd = (0.0 if math.isinf(float(source_detector_dist))
                else 1.0 / float(source_detector_dist))
     # The kernel clamps the center slice to these bounds.  At the low bound, the highest
@@ -565,12 +573,12 @@ def _cone_forward_view_batch_triton(values, pixel_indices, view_params_batch,
     with torch.cuda.device(values.device), compile_lock:
         _cone_forward_kernel[grid](
             *contract, values, out,
-            int(num_pixels), int(num_channels), launch_rows, row_stride, band_len,
-            int(slice_start), out_view_stride,
+            int(num_views), int(num_pixels), int(num_channels), launch_rows, row_stride,
+            band_len, int(slice_start), out_view_stride,
             float(delta_voxel_slice), (int(num_slices) - 1) / 2.0, inv_sdd,
             k_center_lo, k_center_hi,
             DET_CHANNEL_RADIUS=int(det_channel_radius), VOX_SLICE_RADIUS=slice_radius,
-            BLOCK_P=block_p, BLOCK_R=block_r,
+            VIEW_GROUP=CONE_FWD_VIEW_GROUP, BLOCK_P=block_p, BLOCK_R=block_r,
             num_warps=CONE_FWD_NUM_WARPS, num_stages=CONE_FWD_NUM_STAGES)
     _COMPILED_LAUNCH_KEYS.add(launch_key)
     if accumulate_into is not None:
