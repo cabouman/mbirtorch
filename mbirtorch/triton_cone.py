@@ -225,7 +225,7 @@ def _cone_back_view_batch_triton(sino_batch, pixel_indices, view_params_batch,
                                  det_channel_radius, det_row_radius,
                                  vox_slice_radius, coeff_power=1,
                                  slice_start=0, band_slices=None, plan=None,
-                                 accumulate_into=None):
+                                 accumulate_into=None, kernel_order=None):
     """This function computes the cone beam back projection of one batch of views with
     Triton.  It replaces :func:`mbirtorch.cone_beam._cone_back_view_batch`.
 
@@ -236,6 +236,9 @@ def _cone_back_view_batch_triton(sino_batch, pixel_indices, view_params_batch,
 
     ``accumulate_into`` is None or the output of an earlier call with the same pixels and
     slices.  If it is given, the function adds this batch to it in place and returns it.
+
+    ``kernel_order`` is None, or the :class:`mbirtorch.projectors.KernelOrder` in which
+    ``sino_batch`` is stored.  If it is given, the kernel reads ``sino_batch`` without a copy.
     """
     if triton is None:
         raise RuntimeError('the Triton cone back body was called without '
@@ -244,6 +247,8 @@ def _cone_back_view_batch_triton(sino_batch, pixel_indices, view_params_batch,
                            'the torch body (see kernel_availability).')
     # The kernel supports only coeff_power 1 and 2.
     if coeff_power not in (1, 2):
+        if kernel_order is not None:
+            sino_batch = kernel_order.usual_view(sino_batch)
         block = _cone_back_view_batch(
             sino_batch, pixel_indices, view_params_batch, num_rows_r,
             num_channels, num_recon_rows, num_recon_cols, num_slices,
@@ -270,9 +275,14 @@ def _cone_back_view_batch_triton(sino_batch, pixel_indices, view_params_batch,
     # The kernel runs on a slice count rounded up to a multiple of 16.  Every
     # slice count passed to the kernel uses this value.
     launch_band = padded_kernel_width(band_len)
-    # This copy puts the channel axis before the row axis, so each tile reads contiguous
-    # memory.  The copy is not padded, because the kernel clamps every sinogram index.
-    sino_t = sino_batch.permute(0, 2, 1).contiguous()
+    if kernel_order is None:
+        # This copy puts the channel axis before the row axis, so each tile reads contiguous
+        # memory.  The copy is not padded, because the kernel clamps every sinogram index.
+        sino_t = sino_batch.permute(0, 2, 1).contiguous()
+    else:
+        sino_t = sino_batch
+    # The stored rows after the last detector row hold zeros, so the kernel can read them.
+    stored_rows = int(sino_t.shape[2])
     contract = [t.contiguous() for t in (n_p, centers, w_p_c, weight_scale,
                                          m0, w_p_r, elevation_mag, z_offset)]
     target = (None if accumulate_into is None else _padded_accumulator(
@@ -288,7 +298,7 @@ def _cone_back_view_batch_triton(sino_batch, pixel_indices, view_params_batch,
     launch_key = ('back', sino_batch.device.index, int(det_channel_radius),
                   int(det_row_radius), int(coeff_power), target is not None, block_p, block_l,
                   int(num_views), int(num_pixels), int(num_channels),
-                  int(num_rows_r), launch_band, int(slice_start))
+                  stored_rows, launch_band, int(slice_start))
     first_launch = launch_key not in _COMPILED_LAUNCH_KEYS
     compile_lock = compile_serialized() if first_launch else contextlib.nullcontext()
     # A Triton launch runs on the current CUDA device of the thread, which is device 0 in a
@@ -297,8 +307,8 @@ def _cone_back_view_batch_triton(sino_batch, pixel_indices, view_params_batch,
         _cone_back_kernel[grid](
             *contract, sino_t, out,
             int(num_views), int(num_pixels), int(num_channels),
-            int(num_rows_r), launch_band, int(slice_start),
-            int(num_channels) * int(num_rows_r),
+            stored_rows, launch_band, int(slice_start),
+            int(num_channels) * stored_rows,
             float(delta_voxel_slice), (int(num_slices) - 1) / 2.0, inv_sdd,
             float(num_rows_r),
             DET_CHANNEL_RADIUS=int(det_channel_radius),
@@ -320,6 +330,8 @@ def _cone_back_view_batch_triton(sino_batch, pixel_indices, view_params_batch,
 _cone_back_view_batch_triton._mbirtorch_no_compile = True
 # The projection loop reads this attribute and passes its running sum as accumulate_into.
 _cone_back_view_batch_triton._adds_into_output = True
+# The projection loop reads this attribute.  The function accepts the argument kernel_order.
+_cone_back_view_batch_triton._accepts_kernel_order = True
 
 
 def _cone_back_view_batch_cost(num_pixels, num_band_rows, args):
@@ -462,7 +474,8 @@ def _cone_forward_view_batch_triton(values, pixel_indices, view_params_batch,
                                     recon_slice_offset, magnification,
                                     source_detector_dist, use_curved_detector,
                                     det_channel_radius, det_row_radius,
-                                    vox_slice_radius, slice_start=0, plan=None):
+                                    vox_slice_radius, slice_start=0, plan=None,
+                                    accumulate_into=None, kernel_order=None):
     """This function computes the cone beam forward projection of one batch of views with
     Triton.  It replaces :func:`mbirtorch.cone_beam._cone_forward_view_batch`.
 
@@ -470,6 +483,10 @@ def _cone_forward_view_batch_triton(values, pixel_indices, view_params_batch,
     has shape (P, L).  When L is less than num_slices, ``values`` holds the L slices that
     start at ``slice_start``.  The sum of the outputs over slice ranges that cover the volume
     is the full projection.  The function ignores ``det_row_radius`` and ``plan``.
+
+    ``accumulate_into`` is None, or the views of this batch in a sinogram that is stored in the
+    :class:`mbirtorch.projectors.KernelOrder` ``kernel_order``.  If it is given, the kernel adds
+    the projection to it in place, and the function returns it.
     """
     if triton is None:
         raise RuntimeError('the Triton cone forward body was called without '
@@ -494,10 +511,12 @@ def _cone_forward_view_batch_triton(values, pixel_indices, view_params_batch,
     values = values.contiguous()
     contract = [t.contiguous() for t in (n_p, centers, w_p_c, weight_scale,
                                          m0, w_p_r, elevation_mag, z_offset)]
-    # The output has the channel axis before the row axis.  It starts at zero, because
-    # the kernel adds into it with atomic operations.
-    out = torch.zeros((num_views, num_channels, launch_rows), dtype=_F32,
-                      device=values.device)
+    # The output has the channel axis before the row axis.  A new output starts at zero,
+    # because the kernel adds into it with atomic operations.
+    out = accumulate_into
+    if out is None:
+        out = torch.zeros((num_views, num_channels, launch_rows), dtype=_F32,
+                          device=values.device)
 
     block_p = _tile_size(CONE_FWD_BLOCK_P, num_pixels, CONE_FWD_MIN_TILE)
     block_r = _tile_size(CONE_FWD_BLOCK_R, launch_rows, CONE_FWD_MIN_TILE)
@@ -528,6 +547,10 @@ def _cone_forward_view_batch_triton(values, pixel_indices, view_params_batch,
             BLOCK_P=block_p, BLOCK_R=block_r,
             num_warps=CONE_FWD_NUM_WARPS, num_stages=CONE_FWD_NUM_STAGES)
     _COMPILED_LAUNCH_KEYS.add(launch_key)
+    if accumulate_into is not None:
+        # The kernel also computes the stored rows after the last detector row.
+        kernel_order.clear_extra_rows(out)
+        return out
     if launch_rows == int(num_rows_r):
         return out.permute(0, 2, 1)
     # This slice removes the padded detector rows before the transpose.
@@ -536,6 +559,9 @@ def _cone_forward_view_batch_triton(values, pixel_indices, view_params_batch,
 
 # maybe_compile reads this attribute and does not compile the function.
 _cone_forward_view_batch_triton._mbirtorch_no_compile = True
+# The projection loop reads this attribute.  The function accepts the arguments accumulate_into
+# and kernel_order.
+_cone_forward_view_batch_triton._accepts_kernel_order = True
 
 
 def _cone_forward_view_batch_cost(num_pixels, band_len, args):

@@ -614,28 +614,35 @@ class TomographyModel(ParameterHandler):
         return to_output_form(recon), recon_dict
 
     # ── projection wrappers ───────────────────────────────────────────────────
-    def sparse_forward_project(self, voxel_values, pixel_indices):
+    def sparse_forward_project(self, voxel_values, pixel_indices, kernel_order=None):
         """This method forward projects the voxel values at ``pixel_indices`` to a full
         sinogram.  The voxel values at one pixel index form a cylinder of voxels through all
         slices.  If the input is a tensor, the output is a tensor.  If the input is ``Shards``,
         or if the model uses several devices, the output is a sinogram split by view across the
-        devices."""
+        devices.
+
+        If ``kernel_order`` is given, the output is stored in this order.  Code inside mbirtorch
+        gets it from :meth:`Projectors.kernel_order`."""
         voxel_values = self._shard_recon(voxel_values)
         if isinstance(voxel_values, _sharding.Shards):
-            return self._sparse_forward_project_sharded(voxel_values, pixel_indices)
+            return self._sparse_forward_project_sharded(voxel_values, pixel_indices,
+                                                        kernel_order=kernel_order)
         return self.projector_functions._sparse_forward_project_single_device(
-            voxel_values, pixel_indices)
+            voxel_values, pixel_indices, kernel_order=kernel_order)
 
-    def sparse_back_project(self, sinogram, pixel_indices, coeff_power=1):
+    def sparse_back_project(self, sinogram, pixel_indices, coeff_power=1, kernel_order=None):
         """This method back projects a sinogram to the voxel cylinders at ``pixel_indices``.
         If the input is a tensor, the output is a tensor.  If the input is ``Shards``, or if the
-        model uses several devices, the output is split by slice across the devices."""
+        model uses several devices, the output is split by slice across the devices.
+
+        If ``kernel_order`` is given, the sinogram must be stored in this order."""
         sinogram = self._shard_sinogram(sinogram)
         if isinstance(sinogram, _sharding.Shards):
             return self._sparse_back_project_sharded(sinogram, pixel_indices,
-                                                     coeff_power=coeff_power)
+                                                     coeff_power=coeff_power,
+                                                     kernel_order=kernel_order)
         return self.projector_functions._sparse_back_project_single_device(
-            sinogram, pixel_indices, coeff_power=coeff_power)
+            sinogram, pixel_indices, coeff_power=coeff_power, kernel_order=kernel_order)
 
     def _band_pool(self, n):
         """This method returns the thread pool for a sharded projection."""
@@ -693,18 +700,20 @@ class TomographyModel(ParameterHandler):
                        for d in sp.devices]
         return sp, rp, view_spans, band_ranges, idx_per_dev
 
-    def _sparse_forward_project_sharded(self, voxel_shards, pixel_indices):
+    def _sparse_forward_project_sharded(self, voxel_shards, pixel_indices,
+                                        kernel_order=None):
         """This method runs the forward projection on voxel values that are split across
         devices."""
         if voxel_shards.placement.is_trivial:
             return _sharding.Shards(
                 [self.projector_functions._sparse_forward_project_single_device(
-                    voxel_shards.tensors[0], pixel_indices)],
+                    voxel_shards.tensors[0], pixel_indices, kernel_order=kernel_order)],
                 self.sino_placement)
-        return self._sparse_forward_project_cylinders(voxel_shards,
-                                                      pixel_indices)
+        return self._sparse_forward_project_cylinders(voxel_shards, pixel_indices,
+                                                      kernel_order=kernel_order)
 
-    def _sparse_forward_project_cylinders(self, voxel_shards, pixel_indices):
+    def _sparse_forward_project_cylinders(self, voxel_shards, pixel_indices,
+                                          kernel_order=None):
         """This method runs the multi-device forward projection.  The voxel cylinders are
         transferred between devices in batches of pixels.  Each device that holds views
         collects each batch of full-height cylinders from the devices that hold slices.  The
@@ -721,11 +730,17 @@ class TomographyModel(ParameterHandler):
         batch_bounds = [(p0, min(p0 + pixel_batch, num_pixels))
                         for p0 in range(0, num_pixels, pixel_batch)]
 
+        def zero_views(count, dev):
+            """This function returns a sinogram block of zeros with ``count`` views."""
+            if kernel_order is not None:
+                return kernel_order.zeros(count, dev)
+            return torch.zeros((count, num_rows, num_channels),
+                               dtype=voxel_shards.dtype, device=dev)
+
         def worker(i, dev):
             v0, v1 = view_spans[i]
             if v1 <= v0:
-                return torch.zeros((0, num_rows, num_channels),
-                                   dtype=voxel_shards.dtype, device=dev)
+                return zero_views(0, dev)
             local_idx = idx_per[i]
             owned = None
 
@@ -746,16 +761,15 @@ class TomographyModel(ParameterHandler):
                 if owned is None:
                     owned = pf.sparse_forward_project_view_range(
                         full_cyl, local_idx[p0:p1], (v0, v1), slice_start=0,
-                        dev_index=i)
+                        dev_index=i, kernel_order=kernel_order)
                 else:
                     pf.sparse_forward_project_view_range(
                         full_cyl, local_idx[p0:p1], (v0, v1), slice_start=0,
-                        dev_index=i, accumulate_into=owned)
+                        dev_index=i, accumulate_into=owned, kernel_order=kernel_order)
                 full_cyl = None
             if owned is None:
                 # If there are no pixels, the output block for the views of this device is zero.
-                owned = torch.zeros((v1 - v0, num_rows, num_channels),
-                                    dtype=voxel_shards.dtype, device=dev)
+                owned = zero_views(v1 - v0, dev)
             return owned
 
         # The thread that uses a transfer to a device also starts that transfer.
@@ -773,7 +787,7 @@ class TomographyModel(ParameterHandler):
         return _sharding.Shards(tensors, sp)
 
     def _sparse_back_project_sharded(self, sino_shards, pixel_indices,
-                                     coeff_power=1):
+                                     coeff_power=1, kernel_order=None):
         """This method runs the multi-device back projection.  The method processes the slices
         in groups.  For each group of slices, every device that holds views back projects its
         views onto the group.  The method then sums the partial results onto the device that
@@ -782,7 +796,7 @@ class TomographyModel(ParameterHandler):
             return _sharding.Shards(
                 [self.projector_functions._sparse_back_project_single_device(
                     sino_shards.tensors[0], pixel_indices,
-                    coeff_power=coeff_power)],
+                    coeff_power=coeff_power, kernel_order=kernel_order)],
                 self.recon_placement)
         sp, rp, view_spans, band_ranges, idx_per = self._banded_setup(pixel_indices)
         pf = self.projector_functions
@@ -817,7 +831,8 @@ class TomographyModel(ParameterHandler):
                                     sino_shards.tensors[i],
                                     idx_per[i], view_spans[i],
                                     slice_start=s0 + l0, band_slices=l1 - l0,
-                                    coeff_power=coeff_power, dev_index=i)
+                                    coeff_power=coeff_power, dev_index=i,
+                                    kernel_order=kernel_order)
                                 if view_spans[i][1] > view_spans[i][0]
                                 else None),
                             executor=pool)

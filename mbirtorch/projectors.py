@@ -14,6 +14,7 @@ import threading
 import torch
 
 from . import _sharding
+from ._utils import padded_kernel_width
 
 _F32 = torch.float32
 
@@ -191,6 +192,45 @@ def compile_serialized():
 
 
 
+class KernelOrder:
+    """This class describes how the hand-written kernels store a sinogram in memory.
+
+    A sinogram usually has the shape (views, rows, channels).  The kernels store it with the
+    shape (views, channels, ``stored_rows``), so that neighboring detector rows are adjacent in
+    memory.  ``stored_rows`` is the number of detector rows rounded up to a multiple of 16.  The
+    stored rows after the last detector row hold zeros.
+    """
+
+    def __init__(self, num_rows, num_channels):
+        self.num_rows = int(num_rows)
+        self.num_channels = int(num_channels)
+        self.stored_rows = padded_kernel_width(num_rows)
+
+    def zeros(self, num_views, device):
+        """This method returns a sinogram of zeros that is stored in this order."""
+        return torch.zeros((int(num_views), self.num_channels, self.stored_rows), dtype=_F32,
+                           device=device)
+
+    def stored_copy(self, sinogram):
+        """This method returns a copy of a sinogram that is stored in this order.  ``sinogram``
+        has the shape (views, rows, channels)."""
+        stored = self.zeros(sinogram.shape[0], sinogram.device)
+        self.usual_view(stored).copy_(sinogram)
+        return stored
+
+    def usual_view(self, stored):
+        """This method returns a view of ``stored`` with the shape (views, rows, channels).
+
+        ``stored`` is a sinogram that is stored in this order.  The view shares its memory and
+        leaves out the stored rows after the last detector row."""
+        return stored[:, :, :self.num_rows].permute(0, 2, 1)
+
+    def clear_extra_rows(self, stored):
+        """This method sets the stored rows after the last detector row to zero."""
+        if self.stored_rows > self.num_rows:
+            stored[:, :, self.num_rows:] = 0
+
+
 class Projectors:
     """This class is used to run the sparse forward and back projections of one model in
     batches of views.  It handles the loop over views and the memory limits, which do not
@@ -263,6 +303,15 @@ class Projectors:
             for dev in model.sino_placement.devices]
         self.view_params_array = self._view_params_per_dev[0]
 
+    def kernel_order(self):
+        """This method returns the :class:`KernelOrder` of the projection functions, or None if
+        one of them accepts only sinograms with the shape (views, rows, channels)."""
+        bodies = (self._fwd_body_per_dev[0], self._back_body_per_dev[0])
+        if not all(getattr(body, '_accepts_kernel_order', False) for body in bodies):
+            return None
+        _, num_rows, num_channels = self.model.get_params('sinogram_shape')
+        return KernelOrder(num_rows, num_channels)
+
     def _effective_view_batch(self, body, num_pixels, band_cols, args):
         """This method returns the number of views in a batch for one call of ``body``.
 
@@ -309,7 +358,7 @@ class Projectors:
     def sparse_forward_project_view_range(self, band_values, pixel_indices,
                                           view_range, slice_start=0,
                                           dev_index=0, plan=None,
-                                          accumulate_into=None):
+                                          accumulate_into=None, kernel_order=None):
         """This method forward projects voxel values into the sinogram block of one range of
         views.
 
@@ -331,6 +380,9 @@ class Projectors:
             accumulate_into: An existing block with the shape of the output, or None.  If a
                 block is given, the method adds the projection to it and returns it.  If None,
                 the method allocates a new block.
+            kernel_order (KernelOrder, optional): If it is given, the output is stored in this
+                order.  The kernel then adds each batch of views into the output itself, so this
+                method does not copy the batches.
 
         Returns:
             A tensor of shape (v1 - v0, rows, num_channels) on the device of the input.  For
@@ -348,8 +400,16 @@ class Projectors:
         # With accumulate_into, every batch is added, including the first, because the block
         # already holds the results of earlier calls.
         adding = out is not None
+        if kernel_order is not None and out is None:
+            out = kernel_order.zeros(v1 - v0, band_values.device)
         for v in range(v0, v1, vb_size):
             view_params_batch = view_params[v:min(v + vb_size, v1)]
+            if kernel_order is not None:
+                fwd_body(band_values, pixel_indices, view_params_batch,
+                         slice_start=slice_start, plan=plan,
+                         accumulate_into=out[v - v0:v - v0 + view_params_batch.shape[0]],
+                         kernel_order=kernel_order, **args)
+                continue
             block = fwd_body(
                 band_values, pixel_indices, view_params_batch,
                 slice_start=slice_start, plan=plan, **args)
@@ -368,7 +428,7 @@ class Projectors:
     def sparse_back_project_view_range(self, local_sino, pixel_indices,
                                        view_range, coeff_power=1,
                                        slice_start=0, band_slices=None,
-                                       dev_index=0, plan=None):
+                                       dev_index=0, plan=None, kernel_order=None):
         """This method back projects the sinogram of one range of views onto the voxels at the
         given pixels.  It is the adjoint of :meth:`sparse_forward_project_view_range`.
 
@@ -384,6 +444,8 @@ class Projectors:
                 other geometries they must keep their default values.
             dev_index (int): The index of the compiled copy of the projection function to use.
             plan: This argument is not used.
+            kernel_order (KernelOrder, optional): The order in which ``local_sino`` is stored.  If
+                None, ``local_sino`` has the shape above.
 
         Returns:
             A tensor of shape (P, slices) on the device of the input.  The number of slices is
@@ -393,8 +455,9 @@ class Projectors:
         v0, v1 = view_range
         args = m._view_batch_args()
         back_body = self._back_body_per_dev[dev_index]
+        num_local_rows = local_sino.shape[1] if kernel_order is None else kernel_order.num_rows
         vb_size = self._effective_view_batch(back_body, pixel_indices.shape[0],
-                                             local_sino.shape[1], args)
+                                             num_local_rows, args)
         view_params = self._view_params_per_dev[dev_index]
         # A hand-written kernel with this attribute adds each batch into the running sum, so
         # the loop holds one output-sized array.
@@ -404,11 +467,12 @@ class Projectors:
             view_params_batch = view_params[v:min(v + vb_size, v1)]
             extra = ({'accumulate_into': out}
                      if adds_into_output and out is not None else {})
+            order = {} if kernel_order is None else {'kernel_order': kernel_order}
             block = back_body(
                 local_sino[v - v0:v - v0 + view_params_batch.shape[0]],
                 pixel_indices, view_params_batch, coeff_power=coeff_power,
                 slice_start=slice_start, band_slices=band_slices, plan=plan,
-                **extra, **args)
+                **extra, **order, **args)
             if out is None or extra:
                 out = block
             else:
@@ -418,7 +482,8 @@ class Projectors:
             block = None
         return out
 
-    def _sparse_forward_project_single_device(self, voxel_values, pixel_indices):
+    def _sparse_forward_project_single_device(self, voxel_values, pixel_indices,
+                                              kernel_order=None):
         """This method forward projects the voxels at the given pixels into a full sinogram on
         device 0.  ``TomographyModel.sparse_forward_project`` calls this method."""
         m = self.model
@@ -428,10 +493,11 @@ class Projectors:
         pixel_indices = torch.as_tensor(pixel_indices, dtype=torch.int64,
                                         device=m.torch_device)
         return self.sparse_forward_project_view_range(
-            voxel_values, pixel_indices, (0, num_views), dev_index=0)
+            voxel_values, pixel_indices, (0, num_views), dev_index=0,
+            kernel_order=kernel_order)
 
     def _sparse_back_project_single_device(self, sinogram, pixel_indices,
-                                           coeff_power=1):
+                                           coeff_power=1, kernel_order=None):
         """This method back projects a full sinogram onto the voxels at ``pixel_indices`` on
         device 0.  ``TomographyModel.sparse_back_project`` calls this method.
 
@@ -440,6 +506,8 @@ class Projectors:
             pixel_indices: A (P,) tensor of indices into the flattened (rows, cols) grid.
             coeff_power (int): The method back projects with the entries A_ij ** coeff_power.
                 The value 2 gives the Hessian diagonal.
+            kernel_order (KernelOrder, optional): The order in which ``sinogram`` is stored.  If
+                None, ``sinogram`` has the shape above.
 
         Returns:
             A (P, num_slices) tensor.  Each row holds the voxels of one pixel across all slices.
@@ -451,4 +519,4 @@ class Projectors:
                                         device=m.torch_device)
         return self.sparse_back_project_view_range(
             sinogram, pixel_indices, (0, num_views), coeff_power=coeff_power,
-            dev_index=0)
+            dev_index=0, kernel_order=kernel_order)
