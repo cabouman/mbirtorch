@@ -13,8 +13,11 @@ from mbirtorch import projectors
 @pytest.fixture(autouse=True)
 def no_compiled_versions():
     """This fixture removes the compiled versions of earlier tests, because they can hide a
-    compilation."""
+    compilation.  It also removes the compiled functions of mbirtorch and their errors.  After a
+    compile error in an earlier test, mbirtorch runs the function without compiling it."""
     torch.compiler.reset()
+    projectors._COMPILE_CACHE.clear()
+    projectors._COMPILE_ERRORS.clear()
 
 
 def count_compiled_versions():
