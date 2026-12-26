@@ -1468,22 +1468,16 @@ class TomographyModel(ParameterHandler):
             weights (numpy or tensor, optional): The weights, with the same shape.
 
         Returns:
-            The prepared sinogram, or the tuple (sinogram, weights) if weights were given.  The
-            prepared weights can be a tensor that is not contiguous in memory, because they are
-            stored in the order in which the reconstruction uses them.  This order adds rows of
-            zeros to each view, so the prepared weights can need slightly more memory than the
-            input.
+            The prepared sinogram, or the tuple (sinogram, weights) if weights were given.
         """
         # The GPUs are chosen before the sinogram is placed on the devices.
         self._apply_device_policy(workload='direct')
         sino = self._shard_sinogram(sinogram)
         if weights is None:
             return sino
-        # A reconstruction that stores its sinograms in the same order does not copy these
-        # weights.
-        kernel_order = self._vcd_kernel_order(weights=weights)
-        _, weights = self._sinogram_for_vcd(self._shard_sinogram(weights), kernel_order)
-        return sino, weights
+        # The weights keep the usual shape, which needs less memory than the order of the kernels.
+        # Each reconstruction that uses the order of the kernels copies them once.
+        return sino, self._shard_sinogram(weights)
 
     def _shard_recon(self, recon):
         """This method copies a reconstruction array to the devices as float32.  The array is
@@ -2013,7 +2007,7 @@ class TomographyModel(ParameterHandler):
         if torch.is_tensor(sinogram):
             sinogram = sinogram.cpu().numpy()
         if torch.is_tensor(weights):
-            weights = weights.contiguous().cpu().numpy()
+            weights = weights.cpu().numpy()
         if self.get_params('auto_regularize_flag'):
             small_sinogram = self.subsample_views(sinogram)
             small_weights = 1 if weights is None else self.subsample_views(weights)
@@ -2957,7 +2951,7 @@ class TomographyModel(ParameterHandler):
                     raise ValueError("all weights are zero.")
             else:
                 weights_np = np.asarray(weights) if not torch.is_tensor(weights) \
-                    else weights.contiguous().cpu().numpy()
+                    else weights.cpu().numpy()
                 low, high = _array_extremes(weights_np)
                 if not (math.isfinite(low) and math.isfinite(high)):
                     raise ValueError("weights contains NaN and/or Inf values.")

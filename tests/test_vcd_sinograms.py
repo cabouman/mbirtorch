@@ -397,8 +397,8 @@ def test_vcd_loop_copies_no_sinogram(geometry, devices, monkeypatch, copied_sino
 
 @pytest.mark.parametrize('devices', DEVICES)
 def test_vcd_continues_an_earlier_run_without_a_copy(devices, monkeypatch, copied_sinograms):
-    # The prepared weights and the error sinogram of the earlier run are already in the order of
-    # the kernels.
+    # The error sinogram of the earlier run is already in the order of the kernels.  The prepared
+    # weights have the usual shape, so each run copies them once on each device.
     _, sinogram, weights = _phantom_sinogram_and_weights((9, 7, 8))
 
     def run(model):
@@ -413,7 +413,8 @@ def test_vcd_continues_an_earlier_run_without_a_copy(devices, monkeypatch, copie
                                     init_recon=model._gather_recon(recon),
                                     init_error_sinogram=saved['error_sinogram'],
                                     fm_hessian=saved['fm_hessian'], rng=rng)
-        assert not copied_sinograms
+        in_kernel_order = model.projector_functions.kernel_order() is not None
+        assert len(copied_sinograms) == 2 * len(devices) * in_kernel_order
         assert np.array_equal(model._gather_sinogram(sino_weights), weights)
         return [model._gather_recon(recon)]
     assert _in_both_orders(run, monkeypatch, devices=devices) <= 1e-5
@@ -538,20 +539,22 @@ def test_vcd_keeps_the_usual_order_if_memory_is_short(enough_memory, set_memory,
     assert _rel_max(recon, expected) <= 1e-5
 
 
-@pytest.mark.parametrize('enough_at_first', [True, False])
-def test_prepared_weights_if_the_free_memory_changes(enough_at_first, set_memory,
-                                                     copied_sinograms):
-    # The recon uses another order than the prepared weights.
+@pytest.mark.parametrize('enough_memory', [True, False])
+def test_prepared_weights_need_no_more_memory(enough_memory, set_memory, copied_sinograms):
+    # The prepared weights have the usual shape.  A recon copies them only if it uses the order of
+    # the kernels.
     _, sinogram, weights = _phantom_sinogram_and_weights((9, 7, 8))
     model, recons = _small_model((9, 7, 8)), []
-    set_memory(model, [enough_at_first])
+    set_memory(model, [enough_memory])
     sino, prepared_weights = model.prepare_sino_for_devices(sinogram, weights)
-    assert len(copied_sinograms) == enough_at_first
-    assert prepared_weights.is_contiguous() != enough_at_first
-    set_memory(model, [not enough_at_first])
+    assert prepared_weights.is_contiguous()
+    assert prepared_weights.untyped_storage().nbytes() == weights.nbytes
+    assert not copied_sinograms
     for array in (prepared_weights, weights):
+        copied_sinograms.clear()
         recon, _ = model.recon(sino, weights=array, max_iterations=2,
                                rng=np.random.default_rng(5), **OPTIONS)
+        assert len(copied_sinograms) == enough_memory
         recons.append(recon)
     assert _rel_max(*recons) <= 1e-5
     assert np.array_equal(prepared_weights, weights)
@@ -562,7 +565,7 @@ def test_memory_check_subtracts_the_memory_that_the_loop_uses(monkeypatch):
     # in its order.  Only a run that resumes uses the memory of init_recon.
     model = _small_model((9, 7, 8))
     kernel_order, usual = model.projector_functions.kernel_order(), torch.ones((9, 7, 8))
-    _, stored = model.prepare_sino_for_devices(usual, usual)
+    stored = kernel_order.usual_view(kernel_order.stored_copy(usual))
     recon = torch.ones(model.get_params('recon_shape'))
     monkeypatch.setattr(_memory_estimate, 'bytes_already_on_devices', lambda devices, arrays: [
         sum(4 * array.numel() for array in arrays)])
