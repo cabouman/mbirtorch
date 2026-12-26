@@ -73,9 +73,11 @@ def test_new_geometry_values_do_not_compile_again():
     angles = np.linspace(0, 2 * np.pi, 8, endpoint=False)
     recon_shape = (16, 16, 6)
 
-    def project(scale):
-        model = mbirtorch.ConeBeamModel(sinogram_shape, angles, source_detector_dist=64.0 * scale,
-                                        source_iso_dist=32.0 * scale ** 2)
+    def project(step):
+        # A user may give a distance as an int.
+        model = mbirtorch.ConeBeamModel(sinogram_shape, angles, source_detector_dist=100 + step,
+                                        source_iso_dist=50 + step)
+        scale = 1.0 + 0.001 * step
         model.configure_devices(devices=['cpu'])
         model.set_params(no_warning=True, recon_shape=recon_shape, delta_voxel=0.5 * scale,
                          delta_det_channel=scale, delta_det_row=scale, det_channel_offset=scale,
@@ -83,10 +85,10 @@ def test_new_geometry_values_do_not_compile_again():
         model.back_project(model.forward_project(np.ones(recon_shape, dtype=np.float32)))
         return model._get_psf_radii()
 
-    radii = project(1.0)
+    radii = project(0)
     before = count_compiled_versions()
-    for scale in (1.001, 1.002):
+    for step in (1, 2):
         # Torch must compile again if the number of terms in a loop changes.
-        assert project(scale) == radii
+        assert project(step) == radii
     assert before['_cone_forward_view_batch'] > 0
     assert count_compiled_versions() == before

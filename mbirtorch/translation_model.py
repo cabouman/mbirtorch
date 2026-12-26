@@ -284,7 +284,9 @@ class TranslationModel(TomographyModel):
         gp_names = ['delta_det_row', 'delta_det_channel', 'det_row_offset',
                     'det_channel_offset', 'source_detector_dist', 'delta_voxel',
                     'voxel_row_aspect', 'voxel_slice_aspect']
-        (ddr, ddc, dro, dco, sdd, dv, vra, vsa) = self.get_params(gp_names)
+        # torch.compile compiles again for a new int, so each value becomes a float.
+        (ddr, ddc, dro, dco, sdd, dv, vra, vsa) = [
+            1.0 * value for value in self.get_params(gp_names)]
         sinogram_shape = self.get_params('sinogram_shape')
         recon_shape = self.get_params('recon_shape')
         det_channel_radius, det_row_radius, vox_slice_radius = self._get_psf_radii()
