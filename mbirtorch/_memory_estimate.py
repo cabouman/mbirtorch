@@ -627,9 +627,9 @@ def estimate_peak_device_bytes(plan):
                    + padded * _F32_BYTES)
         return batch * per_row
 
-    # There is at most one weights array with the shape of the sinogram.  A supplied array is
-    # held from the direct reconstruction onward.  An unweighted run builds an array of ones
-    # in the Hessian step and releases it at the end of that step.
+    # A reconstruction holds at most one weights array.  A supplied array is held from the
+    # direct reconstruction onward.  An unweighted run builds an array of ones in the Hessian
+    # step and releases it at the end of that step.
     def supplied_weights_term(i):
         """This function returns the bytes of the weights that the caller supplies."""
         return vcd_sino_dev(i) if plan.weights_supplied else 0
@@ -1096,7 +1096,7 @@ def qggmrf_cylinder_count(model):
 
 def plan_from_model(model, devices, workload='recon', partition_sequence=None,
                     weights=None, init_recon=None, fm_hessian=None,
-                    prox_input=None, init_error_sinogram=None):
+                    prox_input=None, init_error_sinogram=None, kernel_order=None):
     """This function builds a :class:`MemoryEstimateInputs` for ``model`` on a given list of devices.
 
     The device list is an argument, so the caller can test device counts that differ from
@@ -1105,7 +1105,8 @@ def plan_from_model(model, devices, workload='recon', partition_sequence=None,
     reconstruction, which is the filter and one back projection.  ``'denoise'`` is one call
     of QGGMRFDenoiser.  ``'forward'`` and ``'back'`` are one call of ``forward_project`` and
     ``back_project``.  For a denoiser, the function checks that the sinogram shape equals
-    the image shape.
+    the image shape.  ``kernel_order`` is the order in which the VCD loop stores its sinograms,
+    or None for the shape (views, rows, channels).
     """
     sinogram_shape = tuple(int(s) for s in model.get_params('sinogram_shape'))
     recon_shape = tuple(int(s) for s in model.get_params('recon_shape'))
@@ -1146,7 +1147,6 @@ def plan_from_model(model, devices, workload='recon', partition_sequence=None,
     num_pixels_grid = recon_shape[0] * recon_shape[1]
 
     view_batch_bytes = None if denoising else _model_view_batch_bytes(model, len(devices))
-    kernel_order = None if denoising else model.projector_functions.kernel_order()
 
     return MemoryEstimateInputs(
         sinogram_shape=sinogram_shape,

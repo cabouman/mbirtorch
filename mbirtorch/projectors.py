@@ -291,6 +291,9 @@ class Projectors:
     # The default view batch size of a torch projection function when model.view_batch_size
     # is None.  A hand-written kernel supplies its own default instead.
     VIEW_BATCH_BODY_DEFAULT = 64
+    # The largest number of additional rows in the order of the kernels, as a fraction of the
+    # detector rows.  More additional rows would cost much memory and time.
+    MAX_ADDED_ROWS = 0.25
 
     def _transient_budget_bytes(self, n_devices=None):
         if self.model.torch_device.type == 'cpu':
@@ -344,8 +347,12 @@ class Projectors:
         self.view_params_array = self._view_params_per_dev[0]
 
     def kernel_order(self):
-        """This method returns the :class:`KernelOrder` of the projection functions, or None if
-        one of them accepts only sinograms with the shape (views, rows, channels).
+        """This method returns the :class:`KernelOrder` in which VCD should store its sinograms,
+        or None if VCD should store them with the shape (views, rows, channels).
+
+        The method returns None if one of the projection functions accepts only sinograms with
+        this shape.  It also returns None if the detector has so few rows that the order needs
+        more additional rows than ``MAX_ADDED_ROWS`` allows.
 
         The attribute ``_kernel_order`` of a hand-written kernel is a function.  It returns the
         order for a number of detector rows, a number of channels, and a ``det_row_radius``.  The
@@ -354,7 +361,9 @@ class Projectors:
         if None in orders:
             return None
         _, num_rows, num_channels = self.model.get_params('sinogram_shape')
-        return orders[0](num_rows, num_channels, self.model._view_batch_args()['det_row_radius'])
+        order = orders[0](num_rows, num_channels, self.model._view_batch_args()['det_row_radius'])
+        few_rows_added = order.stored_rows <= (1 + self.MAX_ADDED_ROWS) * order.num_rows
+        return order if few_rows_added else None
 
     def _effective_view_batch(self, body, num_pixels, band_cols, args):
         """This method returns the number of views in a batch for one call of ``body``.

@@ -12,7 +12,7 @@ import pytest
 import torch
 
 import mbirtorch
-from mbirtorch import _sharding
+from mbirtorch import _memory_estimate, _sharding
 from mbirtorch.cone_beam import _cone_back_view_batch, _cone_forward_view_batch
 from mbirtorch.multiaxis_parallel import (_multiaxis_back_view_batch,
                                           _multiaxis_forward_view_batch)
@@ -30,6 +30,16 @@ DEVICES = [
     pytest.param(['cuda:0', 'cuda:1'], id='two gpus', marks=pytest.mark.skipif(
         torch.cuda.device_count() < 2, reason='needs two CUDA devices')),
 ]
+
+
+MAX_ADDED_ROWS = Projectors.MAX_ADDED_ROWS
+
+
+@pytest.fixture(autouse=True)
+def order_of_the_kernels_for_small_detectors(monkeypatch):
+    """The detectors of these tests have few rows, so mbirtorch would keep the usual order.  This
+    fixture removes the limit on the additional rows."""
+    monkeypatch.setattr(Projectors, 'MAX_ADDED_ROWS', np.inf)
 
 
 def _with_kernel_order(forward, back, kernel_order_function):
@@ -161,6 +171,18 @@ def test_kernel_order_needs_both_kernels():
     model._view_batch_bodies = lambda: (FUNCTIONS['cone'][0], _cone_back_view_batch)
     model.create_projectors()
     assert model.projector_functions.kernel_order() is None
+
+
+@pytest.mark.parametrize('geometry,num_rows,has_order', [
+    ('cone', 1, False), ('cone', 113, False), ('cone', 128, True), ('cone', 1008, True),
+    ('parallel', 1, False), ('parallel', 16, True)])
+def test_vcd_keeps_the_usual_order_for_few_detector_rows(geometry, num_rows, has_order,
+                                                         monkeypatch):
+    # For few detector rows, the order of the kernels needs several times as much memory.
+    monkeypatch.setattr(Projectors, 'MAX_ADDED_ROWS', MAX_ADDED_ROWS)
+    kernel_order = _small_model((9, num_rows, 8),
+                                geometry=geometry).projector_functions.kernel_order()
+    assert (kernel_order is not None) == has_order
 
 
 @pytest.mark.parametrize('row_margin', [1, 3, 17])
@@ -325,23 +347,54 @@ def test_vcd_continues_an_earlier_run_without_a_copy(devices, monkeypatch, copie
     assert _in_both_orders(run, monkeypatch, devices=devices) <= 1e-5
 
 
-def test_vcd_uses_the_memory_of_prepared_weights():
-    # The memory check subtracts the caller's weights only if the loop uses their memory.
+# ── the memory of the order of the kernels ───────────────────────────────────
+@pytest.mark.parametrize('enough_memory', [True, False])
+def test_vcd_keeps_the_usual_order_if_memory_is_short(enough_memory, monkeypatch,
+                                                      copied_sinograms):
+    _, sinogram, weights = _phantom_sinogram_and_weights((9, 7, 8))
     model = _small_model((9, 7, 8))
-    weights = torch.ones((9, 7, 8))
+    usual, new = (
+        max(model._estimate_memory(weights=weights, kernel_order=order).per_device_peaks())
+        for order in (None, model.projector_functions.kernel_order()))
+    assert usual < new
+    # This memory is enough for both orders, or only for the usual order.
+    memory = (1 + model.memory_check_margin) * (new + 1 if enough_memory else (usual + new) / 2)
+    monkeypatch.setattr(_memory_estimate, 'device_budget_bytes', lambda device: memory)
+
+    recon, _ = model.recon(sinogram, weights=weights, max_iterations=2,
+                           rng=np.random.default_rng(5), **OPTIONS)
+    assert len(copied_sinograms) == (1 if enough_memory else 0)
+    monkeypatch.setattr(Projectors, 'kernel_order', lambda self: None)
+    expected, _ = model.recon(sinogram, weights=weights, max_iterations=2,
+                              rng=np.random.default_rng(5), **OPTIONS)
+    assert _rel_max(recon, expected) <= 1e-5
+
+
+def test_memory_check_subtracts_the_memory_that_the_loop_uses(monkeypatch):
+    # The loop uses the memory of the caller's weights only if they are stored in its order.
+    model = _small_model((9, 7, 8))
+    kernel_order, weights = model.projector_functions.kernel_order(), torch.ones((9, 7, 8))
     _, prepared_weights = model.prepare_sino_for_devices(weights, weights)
-    assert model._vcd_uses_memory_of(prepared_weights)
-    assert not model._vcd_uses_memory_of(weights)
+    estimate, subtracted = model._estimate_memory(weights=weights), []
+    monkeypatch.setattr(_memory_estimate, 'bytes_already_on_devices',
+                        lambda devices, arrays: subtracted.append(len(arrays)))
+    for array, order in ((prepared_weights, kernel_order), (weights, kernel_order),
+                         (prepared_weights, None), (weights, None)):
+        model._layout_capacity(['cpu'], estimate, dict(weights=array), order)
+    assert subtracted == [1, 0, 1, 1]
 
 
 def test_memory_estimate_counts_the_stored_rows():
     # The kernels store 32 rows for a detector with 7 rows.
     model = _small_model((9, 7, 8))
     weights = np.ones((9, 7, 8), dtype=np.float32)
-    estimate = model._estimate_memory(devices=[torch.device('cpu')], workload='recon',
-                                      weights=weights)
-    loop_terms = dict(estimate.phases[-1].terms)
-    assert loop_terms['error sinogram'] == loop_terms['weights'] == [9 * 32 * 8 * 4]
+    names = {'error sinogram', 'weights', 'weighted error sinogram', 'delta sinogram'}
+    for kernel_order, rows in ((None, 7), (model.projector_functions.kernel_order(), 32)):
+        estimate = model._estimate_memory(weights=weights, kernel_order=kernel_order)
+        sinograms = [term for phase in estimate.phases if phase.name.startswith('subset')
+                     for term in phase.terms if term[0] in names]
+        assert {name for name, _ in sinograms} == names
+        assert all(per_device == [9 * rows * 8 * 4] for _, per_device in sinograms)
 
 
 # ── the array of ones of an unweighted reconstruction ────────────────────────
@@ -372,8 +425,7 @@ def test_unweighted_recon_releases_its_array_of_ones(num_devices, monkeypatch):
 def test_memory_estimate_counts_no_weights_in_an_unweighted_loop():
     model = _small_model()
     for weights, expected in ((None, False), (np.ones((9, 7, 8), dtype=np.float32), True)):
-        estimate = model._estimate_memory(devices=[torch.device('cpu')], workload='recon',
-                                          weights=weights)
+        estimate = model._estimate_memory(weights=weights)
         loop_terms = [dict(phase.terms)['weights'] for phase in estimate.phases
                       if phase.name.startswith('subset')]
         assert loop_terms

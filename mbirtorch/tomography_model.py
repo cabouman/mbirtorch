@@ -1030,17 +1030,18 @@ class TomographyModel(ParameterHandler):
             self.create_projectors()
 
     # ── memory estimates and the automatic device count ───────────────────────
-    def _estimate_memory(self, devices=None, workload='recon',
+    def _estimate_memory(self, devices=None, workload='recon', kernel_order=None,
                          **call_arrays):
         """This method returns the estimated peak memory of each device for a list of devices.
         If ``devices`` is None, it uses the current devices.  The argument ``workload`` is
-        'recon' or 'direct'."""
+        'recon' or 'direct'.  The argument ``kernel_order`` is the order in which the VCD loop
+        stores its sinograms, or None for the shape (views, rows, channels)."""
 
         devices = list(self.sino_placement.devices if devices is None
                        else devices)
         return _memory_estimate.estimate_peak_device_bytes(
             _memory_estimate.plan_from_model(self, devices, workload=workload,
-                                             **call_arrays))
+                                             kernel_order=kernel_order, **call_arrays))
 
     def _candidate_devices(self, num_devices):
         return [torch.device(f'cuda:{i}') for i in range(num_devices)]
@@ -1216,16 +1217,16 @@ class TomographyModel(ParameterHandler):
                                                        'recon_shape'])
         return len(devices) <= max(int(sinogram_shape[0]), int(recon_shape[2]))
 
-    def _layout_capacity(self, devices, estimate, call_arrays):
+    def _layout_capacity(self, devices, estimate, call_arrays, kernel_order=None):
         """This method returns True if the estimated peak memory in ``estimate`` fits on
         ``devices``.  It also returns the table rows that an error message uses to report the
-        result."""
+        result.  ``kernel_order`` is the order in which the VCD loop stores its sinograms."""
         budgets = [_memory_estimate.device_budget_bytes(d) for d in devices]
-        # The VCD loop may need its own copy of the weights and of the error sinogram.  Then the
-        # memory of the caller's array does not reduce the memory that the loop needs.
+        # The VCD loop copies the caller's weights and error sinogram if they are stored in
+        # another order.  Their memory then does not reduce the memory that the loop needs.
         arrays = [array for name, array in call_arrays.items()
                   if name not in ('weights', 'init_error_sinogram')
-                  or self._vcd_uses_memory_of(array)]
+                  or self._vcd_uses_memory_of(array, kernel_order)]
         bytes_already_on_devices = _memory_estimate.bytes_already_on_devices(devices, arrays)
         return _memory_estimate.layout_fits(
             estimate, budgets, bytes_already_on_devices, margin=self.memory_check_margin)
@@ -1379,23 +1380,39 @@ class TomographyModel(ParameterHandler):
         return self._split_to_shards(sinogram, self.sino_placement, num_views,
                                      what='sinogram (view axis)')
 
-    def _sinogram_for_vcd(self, sinogram):
+    def _vcd_kernel_order(self, **call_arrays):
+        """This method returns the :class:`mbirtorch.projectors.KernelOrder` in which the VCD
+        loop stores its sinograms, or None if the loop stores them with the shape (views, rows,
+        channels).
+
+        In the order of the kernels, no projection copies a sinogram, but the rows of zeros need
+        memory.  The loop uses this order only if the estimated peak memory fits on the devices.
+        The choice of the devices does not depend on the order, so every reconstruction that fits
+        in memory with the usual shape still runs.  ``call_arrays`` are the arguments of
+        :meth:`_estimate_memory` that describe the reconstruction."""
+        kernel_order = self.projector_functions.kernel_order()
+        if kernel_order is None:
+            return None
+        estimate = self._estimate_memory(kernel_order=kernel_order, **call_arrays)
+        fits, _rows = self._layout_capacity(self.sino_placement.devices, estimate, call_arrays,
+                                            kernel_order)
+        return kernel_order if fits else None
+
+    @staticmethod
+    def _sinogram_for_vcd(sinogram, kernel_order):
         """This method prepares a sinogram on the devices for the VCD loop.
 
-        The loop holds its sinograms in the order of the kernels, if the kernels have one, so
-        that no projection copies a sinogram.  The method returns the pair (stored, view).
-        ``stored`` is the sinogram in the order of the kernels, and only the loop uses it.
-        ``view`` has the usual shape and shares the memory of ``stored``.  If the kernels have
-        no order of their own, both are ``sinogram`` itself."""
-        kernel_order = self.projector_functions.kernel_order()
+        The method returns the pair (stored, view).  ``stored`` is the sinogram in the order
+        ``kernel_order``, and only the loop uses it.  ``view`` has the usual shape and shares the
+        memory of ``stored``.  If ``kernel_order`` is None, both are ``sinogram`` itself."""
         if kernel_order is None:
             return sinogram, sinogram
         stored = _sharding.on_each_tensor(kernel_order.stored, sinogram)
         return stored, _sharding.on_each_tensor(kernel_order.usual_view, stored)
 
-    def _vcd_uses_memory_of(self, sinogram):
+    @staticmethod
+    def _vcd_uses_memory_of(sinogram, kernel_order):
         """This method returns False if :meth:`_sinogram_for_vcd` would copy ``sinogram``."""
-        kernel_order = self.projector_functions.kernel_order()
         return kernel_order is None or all(
             kernel_order.stored_behind(tensor) is not None
             for tensor in _memory_estimate._iter_tensors(sinogram))
@@ -1435,7 +1452,8 @@ class TomographyModel(ParameterHandler):
         if weights is None:
             return sino
         # The VCD loop uses the memory of these weights, so no reconstruction copies them.
-        _, weights = self._sinogram_for_vcd(self._shard_sinogram(weights))
+        kernel_order = self._vcd_kernel_order(weights=weights)
+        _, weights = self._sinogram_for_vcd(self._shard_sinogram(weights), kernel_order)
         return sino, weights
 
     def _shard_recon(self, recon):
@@ -1514,13 +1532,14 @@ class TomographyModel(ParameterHandler):
         return recon
 
     def _initial_error_state(self, sinogram, init_recon, weights,
-                             constant_weights, scale_recon_to_sinogram):
+                             constant_weights, scale_recon_to_sinogram, kernel_order=None):
         """This method returns the initial pair (error_sinogram, init_recon).  Both are scaled
-        by the scale factor alpha that best fits the projection to the sinogram."""
+        by the scale factor alpha that best fits the projection to the sinogram.  The method
+        stores the error sinogram in the order ``kernel_order`` and returns a view with the usual
+        shape."""
         self.logger.info('Initializing error sinogram')
         # The projection becomes the error sinogram, so it is computed in the order of the VCD
         # loop.
-        kernel_order = self.projector_functions.kernel_order()
         fwd = self._forward_project(init_recon, output_sharded=True, kernel_order=kernel_order)
         if kernel_order is not None:
             fwd = _sharding.on_each_tensor(kernel_order.usual_view, fwd)
@@ -2625,10 +2644,15 @@ class TomographyModel(ParameterHandler):
                              f'{tuple(sinogram.shape)}.')
 
         # The GPUs must be chosen before the first large allocation.
-        memory_estimate = self._apply_device_policy(
-            partition_sequence=partition_sequence, weights=weights,
-            init_recon=init_recon, fm_hessian=fm_hessian,
-            prox_input=prox_input, init_error_sinogram=init_error_sinogram)
+        call_arrays = dict(partition_sequence=partition_sequence, weights=weights,
+                           init_recon=init_recon, fm_hessian=fm_hessian,
+                           prox_input=prox_input, init_error_sinogram=init_error_sinogram)
+        memory_estimate = self._apply_device_policy(**call_arrays)
+        kernel_order = self._vcd_kernel_order(**call_arrays)
+        if memory_estimate is not None:
+            # The recorded estimate describes the order in which the loop stores its sinograms.
+            memory_estimate = self._record_memory_estimate(
+                self._estimate_memory(kernel_order=kernel_order, **call_arrays))
         if _memory_estimate.calibration_enabled():
             # The peak memory counters are reset here, once per reconstruction.
             _memory_estimate.calibration_start(self.sino_placement.devices)
@@ -2640,7 +2664,8 @@ class TomographyModel(ParameterHandler):
         if constant_weights:
             stored_weights = weights = 1
         else:
-            stored_weights, weights = self._sinogram_for_vcd(self._shard_sinogram(weights))
+            stored_weights, weights = self._sinogram_for_vcd(self._shard_sinogram(weights),
+                                                             kernel_order)
 
         if init_error_sinogram is not None and init_recon is None:
             raise ValueError('init_error_sinogram requires init_recon (the pair must be a '
@@ -2669,11 +2694,11 @@ class TomographyModel(ParameterHandler):
         else:
             error_sinogram, init_recon = self._initial_error_state(
                 sinogram, init_recon, weights, constant_weights,
-                scale_recon_to_sinogram)
+                scale_recon_to_sinogram, kernel_order)
 
         sinogram = None
         stored_error, error_sinogram = self._sinogram_for_vcd(
-            self._shard_sinogram(error_sinogram))
+            self._shard_sinogram(error_sinogram), kernel_order)
 
         if prox_input is not None:
             if isinstance(prox_input, _sharding.Shards):
@@ -2723,7 +2748,7 @@ class TomographyModel(ParameterHandler):
 
         vcd_subset_updater = self.create_vcd_subset_updater(
             fm_hessian, weights=stored_weights, prox_input=prox_input,
-            kernel_order=self.projector_functions.kernel_order())
+            kernel_order=kernel_order)
 
         self.logger.info('Starting VCD iterations')
         if verbose >= 2:
