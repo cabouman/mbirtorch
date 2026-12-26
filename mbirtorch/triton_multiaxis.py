@@ -131,7 +131,9 @@ def _multiaxis_back_kernel(n_p_ptr, centers_ptr, m0_ptr,
 
     acc = tl.zeros((BLOCK_P, BLOCK_L), dtype=tl.float32)
     for v in range(num_views):
-        pix_base = v.to(tl.int64) * num_pixels + p_offs
+        # These indices fit in int32, because the memory limit of one batch of views keeps
+        # each array well below 2**31 values.
+        pix_base = v * num_pixels + p_offs
         n_p = tl.load(n_p_ptr + pix_base, mask=p_mask, other=0.0)
         centers = tl.load(centers_ptr + pix_base, mask=p_mask, other=0)
         m0 = tl.load(m0_ptr + pix_base, mask=p_mask, other=0.0)
@@ -156,7 +158,7 @@ def _multiaxis_back_kernel(n_p_ptr, centers_ptr, m0_ptr,
                               num_rows_f + DET_ROW_RADIUS)
         m_dist = m - m_center
         center_row = m_center.to(tl.int32)
-        sino_view_ptr = sino_ptr + v.to(tl.int64) * sino_view_stride
+        sino_view_ptr = sino_ptr + v * sino_view_stride
 
         for tr in _tap_range(-DET_ROW_RADIUS, DET_ROW_RADIUS + 1):
             # In the vertical trapezoid rule, the footprint sets the width, and l_max_r caps it.
@@ -181,7 +183,7 @@ def _multiaxis_back_kernel(n_p_ptr, centers_ptr, m0_ptr,
                     w_chan = w_chan * w_chan
                 n_chan = tl.minimum(tl.maximum(n_tap, 0), num_channels - 1)
                 # The sinogram views are in channel-major order, so the row axis is contiguous.
-                chan_ptr = sino_view_ptr + n_chan.to(tl.int64) * row_stride
+                chan_ptr = sino_view_ptr + n_chan * row_stride
                 vals = tl.load((chan_ptr[:, None] + center_row) + (FIRST_ROW + tr),
                                mask=tile_mask, other=0.0)
                 row_vals = row_vals + w_chan[:, None] * vals
