@@ -111,7 +111,8 @@ def _parallel_back_kernel(n_p_ptr, centers_ptr, w_p_c_ptr, weight_scale_ptr,
     acc = tl.zeros((BLOCK_P, BLOCK_R), dtype=tl.float32)
     for v in range(num_views):
         # The offsets of the views need 64-bit integers.  The views of one batch can hold more than
-        # 2**31 values, because the sinogram is stored with all detector rows.
+        # 2**31 values, because the sinogram is stored with all detector rows.  The offsets inside
+        # one view fit in 32-bit integers.
         pix_base = v.to(tl.int64) * num_pixels + p_offs
         n_p = tl.load(n_p_ptr + pix_base, mask=p_mask, other=0.0)
         centers = tl.load(centers_ptr + pix_base, mask=p_mask, other=0)
@@ -135,7 +136,7 @@ def _parallel_back_kernel(n_p_ptr, centers_ptr, w_p_c_ptr, weight_scale_ptr,
                 w_chan = w_chan * w_chan
             # The views are channel major.  As a result, the row axis is
             # contiguous, and each tile reads memory with unit stride.
-            row_ptr = sino_view_ptr + n_tap.to(tl.int64) * row_stride
+            row_ptr = sino_view_ptr + n_tap * row_stride
             vals = tl.load(row_ptr[:, None] + r_offs[None, :],
                            mask=tile_mask & live[:, None], other=0.0)
             acc = acc + w_chan[:, None] * vals
