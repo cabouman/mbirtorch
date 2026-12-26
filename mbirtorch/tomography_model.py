@@ -2509,6 +2509,8 @@ class TomographyModel(ParameterHandler):
                                          delta_recon_per_device[i])
                 delta_recon_per_device[:] = _sharding.run_per_device(
                     devices, positivity_worker, executor=self._per_device_pool)
+                # This frees the first projection before the second one is computed.
+                delta_sinogram = None
                 delta_sinogram = self.sparse_forward_project(
                     _sharding.Shards(delta_recon_per_device, recon_placement), pixel_indices,
                     kernel_order=kernel_order)

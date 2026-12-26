@@ -347,6 +347,31 @@ def test_vcd_continues_an_earlier_run_without_a_copy(devices, monkeypatch, copie
     assert _in_both_orders(run, monkeypatch, devices=devices) <= 1e-5
 
 
+@pytest.mark.parametrize('devices', DEVICES)
+def test_positivity_frees_the_first_projection_of_an_update(devices, monkeypatch):
+    # With the positivity constraint, VCD projects each update twice.
+    model = _small_model(devices=devices)
+    model.set_params(no_warning=True, positivity_flag=True)
+    project, projections, alive = model.sparse_forward_project, [], []
+
+    def recording_projection(*args, **kwargs):
+        alive.append(sum(reference() is not None for reference in projections))
+        sinogram = project(*args, **kwargs)
+        projections.extend(weakref.ref(tensor) for tensor in _tensors(sinogram))
+        return sinogram
+
+    updater = model.create_vcd_subset_updater
+
+    def recording_updater(*args, **kwargs):
+        monkeypatch.setattr(model, 'sparse_forward_project', recording_projection)
+        return updater(*args, **kwargs)
+    monkeypatch.setattr(model, 'create_vcd_subset_updater', recording_updater)
+    sinogram = np.random.default_rng(0).random((9, 7, 8), dtype=np.float32)
+    model.recon(sinogram, max_iterations=2, **OPTIONS)
+    assert len(alive) == 2 * (1 + 4)            # The two iterations have 1 and 4 subsets.
+    assert not any(alive)
+
+
 # ── the memory of the order of the kernels ───────────────────────────────────
 @pytest.mark.parametrize('enough_memory', [True, False])
 def test_vcd_keeps_the_usual_order_if_memory_is_short(enough_memory, monkeypatch,

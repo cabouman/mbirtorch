@@ -1037,8 +1037,7 @@ def estimate_peak_device_bytes(plan):
                     lambda i: (2 if plan.positivity else 1) * cyl(i, p_sub))),
                 ('delta sinogram', per_dev(vcd_sino_dev)),
                 # This is the second output block of a forward projection on several
-                # devices, as described in forward_fixed.  With positivity, the update
-                # projects a second delta while it holds the first.
+                # devices, as described in forward_fixed.
                 ('forward assembly', per_dev(
                     lambda i: vcd_sino_dev(i) if n > 1 and is_view_owner(i) else 0)),
                 ('transferred cylinders', per_dev(
