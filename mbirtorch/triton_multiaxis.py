@@ -87,7 +87,9 @@ def _multiaxis_slice_tap_radius(w_p_r, slope):
     # These two scalar reads synchronize the device once per forward call.
     w_max = float(w_p_r.max())
     slope_min = max(float(slope.min()), _SLOPE_FLOOR)
-    return int(math.floor((w_max + 1.0) / (2.0 * slope_min) + 0.5)) + 1
+    # A slice contributes to a row if its distance from the row is less than
+    # (w_max + 1) / (2 * slope_min) slices.  The center slice is within half a slice of the row.
+    return int(math.floor((w_max + 1.0) / (2.0 * slope_min) + 0.5))
 
 
 @_jit

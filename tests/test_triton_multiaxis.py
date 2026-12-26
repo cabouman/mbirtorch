@@ -110,7 +110,9 @@ def _ma_model(shape=(6, 12, 12), elevation="sweep", row_aspect=1.0,
     part of the variant sweep; only the forward coverage tests set it."""
     num_views = shape[0]
     azimuth = np.linspace(0, np.pi, num_views, endpoint=False)
-    if elevation == "zero":
+    if isinstance(elevation, float):
+        tilt = np.full(num_views, elevation)
+    elif elevation == "zero":
         tilt = np.zeros(num_views)
     elif elevation == "tilt":
         tilt = np.full(num_views, 0.7)
@@ -321,13 +323,17 @@ def test_multiaxis_back_kernel_outside_detector_rows(coeff_power, tol):
     assert _rel_max(kernel_out, reference) <= tol
 
 
-# The shape the forward COVERAGE tests use.  A thin voxel slice pitch against
+# The shapes the forward COVERAGE tests use.  A thin voxel slice pitch against
 # the detector row pitch lowers the slice-to-row slope without touching the
 # vertical footprint, which is exactly what makes more slices reach one row
-# than det_row_radius counts.  It is deliberately not one of the VARIANTS: those
-# sweep the contract for the parity gates, and every one of them happens to
-# need a single slice tap on each side.
-THIN_SLICE_SHAPE = dict(elevation="tilt", slice_aspect=0.5)
+# than det_row_radius counts.  They are deliberately not among the VARIANTS:
+# those sweep the contract for the parity gates, and every one of them happens
+# to need a single slice tap on each side.
+COVERAGE_SHAPES = {
+    "thin_slice": dict(elevation="tilt", slice_aspect=0.5),
+    # At this elevation, a slice at the edge of the radius has a weight of exactly zero, so
+    # rounding errors decide whether the radius is 1 or 2.
+    "edge": dict(elevation=float(np.arcsin(0.8)))}
 
 
 def _vertical_terms(model):
@@ -359,7 +365,7 @@ def _slice_reach(model):
     this model, counted rather than derived.
 
     Returns the largest |k - round(k_center)| over every (pixel, detector row,
-    slice) triple whose vertical trapezoid weight is nonzero -- the exact
+    slice) triple whose vertical trapezoid weight is larger than a rounding error -- the exact
     quantity :func:`mbirtorch.triton_multiaxis._multiaxis_slice_tap_radius` has
     to bound.  Brute force over the whole geometry, so it is an independent
     ruler for that bound and not a second copy of it.
@@ -374,7 +380,7 @@ def _slice_reach(model):
     for v in range(m0.shape[0]):
         rise, width = float(slope[v, 0]), float(w_p_r[v, 0])
         m_p = m0[v][:, None] + rise * k[None, :]                      # (P, S)
-        live = (m_p[:, :, None] - m[None, None, :]).abs() < (width + 1.0) / 2.0
+        live = (m_p[:, :, None] - m[None, None, :]).abs() < (width + 1.0) / 2.0 - 1e-5
         k_center = torch.floor((m[None, :] - m0[v][:, None]) / rise + 0.5)
         dist = (k[None, :, None] - k_center[:, None, :]).abs()      # (P, S, R)
         if bool(live.any()):
@@ -384,7 +390,7 @@ def _slice_reach(model):
     return reach, slope, w_p_r, args
 
 
-@pytest.mark.parametrize("variant", ["strong_tilt", "thin_slice"])
+@pytest.mark.parametrize("variant", ["strong_tilt", "thin_slice", "edge"])
 def test_multiaxis_forward_slice_tap_radius_covers_every_contributing_slice(
         variant):
     """The forward kernel's one hard requirement, checked on any machine.
@@ -396,9 +402,7 @@ def test_multiaxis_forward_slice_tap_radius_covers_every_contributing_slice(
     test can only make indirectly (a dropped slice at the edge of a trapezoid
     carries a small weight and can hide under a relative tolerance).
     """
-    kwargs = (THIN_SLICE_SHAPE if variant == "thin_slice"
-              else VARIANTS[variant])
-    model = _ma_model(device='cpu', **kwargs)
+    model = _ma_model(device='cpu', **{**VARIANTS, **COVERAGE_SHAPES}[variant])
     reach, slope, w_p_r, args = _slice_reach(model)
     radius = _multiaxis_slice_tap_radius(w_p_r, slope)
     print(f"multiaxis forward slice-tap coverage ({variant}): "
@@ -410,21 +414,19 @@ def test_multiaxis_forward_slice_tap_radius_covers_every_contributing_slice(
     # rather than delegating, and the window it enumerates stays smaller than
     # the volume, so the gather never walks more slices than a scatter would
     # have touched.  A bound that inflated would show up here rather than only
-    # in a sweep.  Neither is a tightness gate -- the bound carries a
-    # deliberate margin, and zero_elevation is the case where that margin is
-    # widest, because its boundary taps carry weight exactly zero.
+    # in a sweep.
     assert radius <= MULTIAXIS_FWD_MAX_SLICE_RADIUS
     assert 2 * radius + 1 <= int(args['num_slices'])
 
 
 @requires_cuda
-@pytest.mark.parametrize("variant", list(VARIANTS))
+@pytest.mark.parametrize("variant", [*VARIANTS, "thin_slice", "edge"])
 def test_multiaxis_forward_kernel_parity(variant):
     # As for the back kernel: the geometry reaches the forward kernel only
-    # through the two eager builders it shares with the torch body, so all five
+    # through the two eager builders it shares with the torch body, so all
     # variants exercise the same kernel with different contract values.  The
     # forward body takes no coeff_power.
-    model = _ma_model(**VARIANTS[variant])
+    model = _ma_model(**{**VARIANTS, **COVERAGE_SHAPES}[variant])
     _, pixel_indices, view_params, args = _body_inputs(model)
     values = _voxel_values(model, pixel_indices)
     reference = _multiaxis_forward_view_batch(values, pixel_indices,
