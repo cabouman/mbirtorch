@@ -1444,7 +1444,9 @@ class TomographyModel(ParameterHandler):
             weights (numpy or tensor, optional): The weights, with the same shape.
 
         Returns:
-            The prepared sinogram, or the tuple (sinogram, weights) if weights were given.
+            The prepared sinogram, or the tuple (sinogram, weights) if weights were given.  The
+            prepared weights can be a tensor that is not contiguous in memory, because they are
+            stored in the order in which the reconstruction uses them.
         """
         # The GPUs are chosen before the sinogram is placed on the devices.
         self._apply_device_policy(workload='direct')
@@ -1756,7 +1758,9 @@ class TomographyModel(ParameterHandler):
         # The projection reads only voxel_values, which is a copy.  When the input is a host
         # array, this line frees the volume on the devices.
         del recon
-        sinogram = self.sparse_forward_project(voxel_values, indices, kernel_order=kernel_order)
+        # A subclass may replace the projection by a method without the argument kernel_order.
+        order = {} if kernel_order is None else {'kernel_order': kernel_order}
+        sinogram = self.sparse_forward_project(voxel_values, indices, **order)
         return sinogram if output_sharded else self._gather_sinogram(sinogram)
 
     def back_project(self, sinogram, output_sharded=False):
@@ -1980,7 +1984,7 @@ class TomographyModel(ParameterHandler):
         if torch.is_tensor(sinogram):
             sinogram = sinogram.cpu().numpy()
         if torch.is_tensor(weights):
-            weights = weights.cpu().numpy()
+            weights = weights.contiguous().cpu().numpy()
         if self.get_params('auto_regularize_flag'):
             small_sinogram = self.subsample_views(sinogram)
             small_weights = 1 if weights is None else self.subsample_views(weights)
@@ -2315,6 +2319,8 @@ class TomographyModel(ParameterHandler):
         weights = None if const_weights else self._as_shards(weights, sino_placement)
         prox_input = (None if prox_input is None
                       else self._as_shards(prox_input, recon_placement))
+        # A subclass may replace the projections by methods without the argument kernel_order.
+        order = {} if kernel_order is None else {'kernel_order': kernel_order}
 
         positivity_flag = self.get_params('positivity_flag')
         fm_constant = 1.0 / (self.get_params('sigma_y') ** 2.0)
@@ -2386,7 +2392,7 @@ class TomographyModel(ParameterHandler):
 
             # The back projection gives the gradient, and fm_constant is 1/sigma_y^2.
             back_projected_error = self.sparse_back_project(
-                weighted_error_sinogram, pixel_indices, kernel_order=kernel_order)
+                weighted_error_sinogram, pixel_indices, **order)
             if not const_weights:
                 weighted_error_sinogram = None
 
@@ -2474,7 +2480,7 @@ class TomographyModel(ParameterHandler):
 
             delta_sinogram = self.sparse_forward_project(
                 _sharding.Shards(delta_recon_per_device, recon_placement), pixel_indices,
-                kernel_order=kernel_order)
+                **order)
 
             def lin_quad_worker(i, dev):
                 local_delta_sinogram = delta_sinogram.tensors[i]
@@ -2513,7 +2519,7 @@ class TomographyModel(ParameterHandler):
                 delta_sinogram = None
                 delta_sinogram = self.sparse_forward_project(
                     _sharding.Shards(delta_recon_per_device, recon_placement), pixel_indices,
-                    kernel_order=kernel_order)
+                    **order)
 
             def apply_worker(i, dev):
                 delta_scaled = alpha_per_device[i] * delta_recon_per_device[i]
@@ -2921,7 +2927,7 @@ class TomographyModel(ParameterHandler):
                     raise ValueError("all weights are zero.")
             else:
                 weights_np = np.asarray(weights) if not torch.is_tensor(weights) \
-                    else weights.cpu().numpy()
+                    else weights.contiguous().cpu().numpy()
                 low, high = _array_extremes(weights_np)
                 if not (math.isfinite(low) and math.isfinite(high)):
                     raise ValueError("weights contains NaN and/or Inf values.")

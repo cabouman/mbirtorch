@@ -372,6 +372,22 @@ def test_positivity_frees_the_first_projection_of_an_update(devices, monkeypatch
     assert not any(alive)
 
 
+def test_projections_of_a_subclass_need_no_kernel_order():
+    # This class replaces the projections by methods with the arguments of mbirtorch 0.2.1.
+    class Model(mbirtorch.ParallelBeamModel):
+        def sparse_forward_project(self, voxel_values, pixel_indices):
+            return super().sparse_forward_project(voxel_values, pixel_indices)
+
+        def sparse_back_project(self, sinogram, pixel_indices, coeff_power=1):
+            return super().sparse_back_project(sinogram, pixel_indices, coeff_power)
+
+    model = Model((9, 7, 8), np.linspace(0, np.pi, 9, endpoint=False), compile_mode='off')
+    model.configure_devices(devices=['cpu'])
+    model.set_params(no_warning=True, verbose=0)
+    recon, _ = model.recon(np.ones((9, 7, 8), dtype=np.float32), max_iterations=2, **OPTIONS)
+    assert np.isfinite(model.forward_project(recon)).all()
+
+
 # ── the memory of the order of the kernels ───────────────────────────────────
 @pytest.mark.parametrize('enough_memory', [True, False])
 def test_vcd_keeps_the_usual_order_if_memory_is_short(enough_memory, monkeypatch,
