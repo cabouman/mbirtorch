@@ -20,11 +20,12 @@ from .multiaxis_parallel import (_multiaxis_back_view_batch,
                                  _multiaxis_forward_view_batch,
                                  _multiaxis_horizontal_data,
                                  _multiaxis_vertical_terms)
-from .projectors import KernelOrder, compile_serialized
+from .projectors import compile_serialized
 # The Triton helper functions come from the cone-beam module.  All kernels share
 # _COMPILED_LAUNCH_KEYS, and each key starts with the name of its kernel.
-from .triton_cone import (_COMPILED_LAUNCH_KEYS, _jit, _padded_accumulator,
-                          _tap_range, _tile_size, _tl_abs, _tl_floor, tl, triton)
+from .triton_cone import (_COMPILED_LAUNCH_KEYS, _cone_kernel_order, _jit,
+                          _padded_accumulator, _tap_range, _tile_size, _tl_abs,
+                          _tl_floor, tl, triton)
 
 _F32 = torch.float32
 
@@ -61,10 +62,10 @@ def _multiaxis_kernel_order(num_rows, num_channels, det_row_radius):
     """This function returns the :class:`mbirtorch.projectors.KernelOrder` of the multiaxis
     kernels.
 
-    The back kernel never reads a row outside the detector, so the order needs no rows of zeros
-    for it, and the function ignores ``det_row_radius``.
+    The order is the same as for the cone kernels, because both back kernels limit the center row
+    in the same way.
     """
-    return KernelOrder(num_rows, num_channels, row_margin=0)
+    return _cone_kernel_order(num_rows, num_channels, det_row_radius)
 
 
 def _multiaxis_slice_tap_radius(w_p_r, slope):
@@ -92,12 +93,12 @@ def _multiaxis_back_kernel(n_p_ptr, centers_ptr, m0_ptr,
                            w_p_c_ptr, weight_scale_ptr,
                            slope_ptr, w_p_r_ptr, l_max_ptr, scale_pow_ptr,
                            sino_ptr, out_ptr,
-                           num_views, num_pixels, num_channels, num_rows,
+                           num_views, num_pixels, num_channels, row_stride,
                            band_len, slice_start, num_slices,
-                           sino_view_stride, row_stride, num_rows_f,
+                           sino_view_stride, num_rows_f,
                            DET_CHANNEL_RADIUS: tl.constexpr,
-                           DET_ROW_RADIUS: tl.constexpr, COEFF_POWER: tl.constexpr,
-                           ACCUMULATE: tl.constexpr,
+                           DET_ROW_RADIUS: tl.constexpr, FIRST_ROW: tl.constexpr,
+                           COEFF_POWER: tl.constexpr, ACCUMULATE: tl.constexpr,
                            BLOCK_P: tl.constexpr, BLOCK_L: tl.constexpr):
     """This function is the Triton back projection kernel.  Each program computes one block of
     pixels and one block of slices of the output.
@@ -110,8 +111,11 @@ def _multiaxis_back_kernel(n_p_ptr, centers_ptr, m0_ptr,
     num_slices.  ``band_len`` is the padded number of slices in the output.  The kernel masks
     pixels with index ``num_pixels`` or greater.  The wrapper returns only the unpadded slices.
     When ``ACCUMULATE`` is True, the kernel adds its result to the values already in ``out``.
-    ``sino_ptr`` points to the views with shape (views, channels, ``row_stride``), and detector
-    row 0 is the first row of each channel.
+
+    ``sino_ptr`` points to the views with shape (views, channels, ``row_stride``).  Detector
+    row 0 is the row ``FIRST_ROW`` of each channel.  The rows before it and after the last
+    detector row hold zeros.  A tap outside the detector rows reads one of these zeros, so the
+    kernel does not test the row.
     """
     p_offs = tl.program_id(0) * BLOCK_P + tl.arange(0, BLOCK_P)     # (BLOCK_P,)
     l_offs = tl.program_id(1) * BLOCK_L + tl.arange(0, BLOCK_L)     # (BLOCK_L,)
@@ -145,27 +149,25 @@ def _multiaxis_back_kernel(n_p_ptr, centers_ptr, m0_ptr,
         # footprint w_p_r, not the slope.
         m = m0[:, None] + slope * k[None, :]                 # (BLOCK_P, BLOCK_L)
         m_center = _tl_floor(m + 0.5)                        # Ties carry zero weight.
-        # The center is clamped before the conversions to int in the tap loop,
-        # because float to int conversion is undefined outside the int32 range.
+        # The center is clamped so that every row tap stays within the rows of its channel.  The
+        # clamp comes before the conversions to int in the tap loop, because float to int
+        # conversion is undefined outside the int32 range.
         m_center = tl.minimum(tl.maximum(m_center, -1.0 - DET_ROW_RADIUS),
                               num_rows_f + DET_ROW_RADIUS)
         sino_view_ptr = sino_ptr + v.to(tl.int64) * sino_view_stride
 
         for tr in _tap_range(0, 2 * DET_ROW_RADIUS + 1):
             m_tap = m_center + (tr - DET_ROW_RADIUS)
-            m_tap_i = m_tap.to(tl.int32)
+            m_row = m_tap.to(tl.int32) + FIRST_ROW
             # In the vertical trapezoid rule, the footprint sets the width, and l_max_r caps it.
-            # A tap outside the detector gets weight zero, and its index is then clamped.
             w_row = tl.maximum((w_p_r + 1.0) / 2.0
                                - _tl_abs(m - m_tap), 0.0)
             w_row = tl.minimum(w_row, l_max_r)
-            w_row = tl.where((m_tap_i >= 0) & (m_tap_i < num_rows), w_row, 0.0)
             if COEFF_POWER == 2:
                 w_row = w_row * w_row
             # scale_pow multiplies the weight after the power is applied.  The wrapper
             # has already raised scale_pow to the same power.
             w_row = w_row * scale_pow
-            m_row = tl.minimum(tl.maximum(m_tap_i, 0), num_rows - 1)
 
             row_vals = tl.zeros((BLOCK_P, BLOCK_L), dtype=tl.float32)
             for tc in _tap_range(0, 2 * DET_CHANNEL_RADIUS + 1):
@@ -259,13 +261,10 @@ def _multiaxis_back_view_batch_triton(sino_batch, pixel_indices,
     # The kernel receives this padded value as its band_len argument.
     launch_band = padded_kernel_width(band_len)
     if kernel_order is None:
-        # The views are copied into channel-major order.  The copy is not padded, because
-        # the kernel clamps every sinogram index.
-        sino_t = sino_batch.permute(0, 2, 1).contiguous()
+        kernel_order = _multiaxis_kernel_order(num_rows_r, num_channels, det_row_radius)
+        sino_t = kernel_order.stored_copy(sino_batch)
     else:
-        # This view starts at the first detector row.
-        sino_t = sino_batch[:, :, kernel_order.first_row:]
-    sino_view_stride, row_stride, _ = sino_t.stride()
+        sino_t = sino_batch
     # These three arrays have one entry for each (view, pixel), so they use 12 bytes per pixel per view.
     contract = [t.contiguous() for t in (n_p, centers, m0)]
     # The reshape converts these arrays to one scalar per view.  It fails if any
@@ -287,7 +286,7 @@ def _multiaxis_back_view_batch_triton(sino_batch, pixel_indices,
                   int(det_row_radius), int(coeff_power), target is not None,
                   block_p, block_l,
                   int(num_views), int(num_pixels), int(num_channels),
-                  int(num_rows_r), row_stride, launch_band, int(slice_start),
+                  kernel_order.stored_rows, launch_band, int(slice_start),
                   int(num_slices))
     first_launch = launch_key not in _COMPILED_LAUNCH_KEYS
     compile_lock = compile_serialized() if first_launch else contextlib.nullcontext()
@@ -296,11 +295,11 @@ def _multiaxis_back_view_batch_triton(sino_batch, pixel_indices,
         _multiaxis_back_kernel[grid](
             *contract, sino_t, out,
             int(num_views), int(num_pixels), int(num_channels),
-            int(num_rows_r), launch_band, int(slice_start), int(num_slices),
-            sino_view_stride, row_stride, float(num_rows_r),
+            kernel_order.stored_rows, launch_band, int(slice_start), int(num_slices),
+            int(num_channels) * kernel_order.stored_rows, float(num_rows_r),
             DET_CHANNEL_RADIUS=int(det_channel_radius),
-            DET_ROW_RADIUS=int(det_row_radius), COEFF_POWER=int(coeff_power),
-            ACCUMULATE=target is not None,
+            DET_ROW_RADIUS=int(det_row_radius), FIRST_ROW=kernel_order.first_row,
+            COEFF_POWER=int(coeff_power), ACCUMULATE=target is not None,
             BLOCK_P=block_p, BLOCK_L=block_l,
             num_warps=MULTIAXIS_BACK_NUM_WARPS,
             num_stages=MULTIAXIS_BACK_NUM_STAGES)
@@ -330,7 +329,9 @@ def _multiaxis_back_view_batch_cost(num_pixels, num_band_rows, args):
     :func:`_multiaxis_back_view_batch_triton`.  Each view uses 12 bytes per pixel and also one
     channel-major copy of its sinogram view.
     """
-    plane_bytes = 4 * int(args['num_channels']) * int(num_band_rows)
+    kernel_order = _multiaxis_kernel_order(num_band_rows, args['num_channels'],
+                                           args['det_row_radius'])
+    plane_bytes = 4 * kernel_order.num_channels * kernel_order.stored_rows
     return 12 * int(num_pixels) + plane_bytes, MULTIAXIS_BACK_VIEW_CHUNK
 
 

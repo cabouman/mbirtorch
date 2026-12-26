@@ -99,11 +99,11 @@ def _rel_max(out, ref):
 # ── the projections in the order of the kernels ──────────────────────────────
 @pytest.mark.parametrize('devices', DEVICES)
 @pytest.mark.parametrize('geometry,num_rows,stored_rows', [
-    # The back kernel of cone beam needs three rows of zeros on each side of the detector rows.
-    # The kernels store 16 rows before the first detector row.
+    # The back kernels of cone beam and of multiaxis parallel beam need three rows of zeros on
+    # each side of the detector rows.  They store 16 rows before the first detector row.
     ('cone', 7, 32), ('cone', 16, 48), ('cone', 136, 160),
-    # The kernels of parallel beam only need a multiple of 16 rows.
-    ('multiaxis', 7, 16), ('multiaxis', 136, 144),
+    ('multiaxis', 7, 32), ('multiaxis', 136, 160),
+    # The kernels of ordinary parallel beam only need a multiple of 16 rows.
     ('parallel', 7, 16), ('parallel', 16, 16), ('parallel', 136, 144)])
 def test_projections_accept_the_order_of_the_kernels(geometry, num_rows, stored_rows, devices):
     shape = (9, num_rows, 8)
