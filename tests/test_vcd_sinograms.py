@@ -249,14 +249,16 @@ def test_vcd_in_the_order_of_the_kernels_with_a_shard_without_views(monkeypatch)
 
 @pytest.fixture
 def copied_sinograms(monkeypatch):
-    """This fixture returns a list that gets the shape of every array that is copied into the
-    order of the kernels."""
-    shapes, stored_copy = [], KernelOrder.stored_copy
+    """This fixture returns a list that gets the shape of every weights array and every error
+    sinogram that VCD copies into the order of the kernels.  A projection in the usual order also
+    makes copies, but the list does not count them."""
+    shapes, stored = [], KernelOrder.stored
 
-    def recording_copy(self, sinogram):
-        shapes.append(tuple(sinogram.shape))
-        return stored_copy(self, sinogram)
-    monkeypatch.setattr(KernelOrder, 'stored_copy', recording_copy)
+    def recording_stored(self, sinogram):
+        if self.stored_behind(sinogram) is None:
+            shapes.append(tuple(sinogram.shape))
+        return stored(self, sinogram)
+    monkeypatch.setattr(KernelOrder, 'stored', recording_stored)
     return shapes
 
 
