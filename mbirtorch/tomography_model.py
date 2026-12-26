@@ -2212,6 +2212,23 @@ class TomographyModel(ParameterHandler):
             return direction, None
         return direction, _qggmrf.qggmrf_slice_pair_sum(slice_sums)
 
+    def _loss_constants(self, device):
+        """This method returns (fm_constant, qggmrf_params) for the compiled functions that run on
+        ``device``.  ``fm_constant`` is 1 / sigma_y^2, and ``qggmrf_params`` is
+        (b, sigma_x, p, q, T).
+
+        fm_constant and sigma_x are tensors, because their values change with the data.
+        torch.compile compiles a function again for a new Python float, but not for a new value
+        in a tensor."""
+        sigma_y, qggmrf_nbr_wts, sigma_x, p, q, T = self.get_params(
+            ['sigma_y', 'qggmrf_nbr_wts', 'sigma_x', 'p', 'q', 'T'])
+
+        def scalar(value):
+            return torch.tensor(value, dtype=torch.float32, device=device)
+
+        return (scalar(1.0 / sigma_y ** 2.0),
+                (_qggmrf.get_b_from_nbr_wts(qggmrf_nbr_wts), scalar(sigma_x), p, q, T))
+
     def create_vcd_subset_updater(self, fm_hessian, weights, prox_input=None):
         """
         This method creates the function that updates one subset of pixels in the recon and
@@ -2246,11 +2263,8 @@ class TomographyModel(ParameterHandler):
                       else self._as_shards(prox_input, recon_placement))
 
         positivity_flag = self.get_params('positivity_flag')
-        fm_constant = 1.0 / (self.get_params('sigma_y') ** 2.0)
-        qggmrf_nbr_wts, sigma_x, p, q, T = self.get_params(
-            ['qggmrf_nbr_wts', 'sigma_x', 'p', 'q', 'T'])
-        b = _qggmrf.get_b_from_nbr_wts(qggmrf_nbr_wts)
-        qggmrf_params = (b, sigma_x, p, q, T)
+        fm_constant, qggmrf_params = zip(*[self._loss_constants(dev) for dev in devices])
+        b = qggmrf_params[0][0]
         sigma_prox = self.get_params('sigma_prox')
         recon_shape = self.get_params('recon_shape')
         max_alpha = self.get_params('max_alpha')
@@ -2321,19 +2335,19 @@ class TomographyModel(ParameterHandler):
             # The halos supply the prior terms that cross a boundary between devices.  The
             # forward model gradient is computed in place in the output of the back projection.
             def prior_worker(i, dev):
-                forward_grad = back_projected_error.tensors[i].mul_(-fm_constant)
-                forward_hess = fm_constant * fm_hessian.tensors[i][pixel_indices_per_device[i]]
+                forward_grad = back_projected_error.tensors[i].mul_(-fm_constant[i])
+                forward_hess = fm_constant[i] * fm_hessian.tensors[i][pixel_indices_per_device[i]]
                 if prox_input is None:
                     grad, hess, slice_sums = _qggmrf.qggmrf_prior_pass_in_chunks(
                         flat_recon.tensors[i], recon_shape, pixel_indices_per_device[i],
-                        qggmrf_params, forward_grad, forward_hess,
+                        qggmrf_params[i], forward_grad, forward_hess,
                         left_halo=halos['left'][i], right_halo=halos['right'][i],
                         chunk_function=prior_pass[i])
                 else:
                     grad = _qggmrf.prox_gradient_at_indices(
                         flat_recon.tensors[i], prox_input.tensors[i],
                         pixel_indices_per_device[i], sigma_prox)
-                    hess = 1 / (sigma_prox ** 2)
+                    hess = torch.tensor(1 / sigma_prox ** 2, dtype=torch.float32, device=dev)
                     slice_sums = None
                 return forward_grad, forward_hess, grad, hess, slice_sums
 
@@ -2359,7 +2373,7 @@ class TomographyModel(ParameterHandler):
                 if prox_input is None:
                     prior_quadratic_part = (
                         prior_quadratic_part
-                        - edge_term[i](delta_recon, indices, recon_shape, qggmrf_params,
+                        - edge_term[i](delta_recon, indices, recon_shape, qggmrf_params[i],
                                        halos['left'][i] is None, halos['right'][i] is None)
                         - slice_pair_sum)
                     for pairs, counts, b_pair in pair_lists:
@@ -2367,7 +2381,7 @@ class TomographyModel(ParameterHandler):
                             _qggmrf.qggmrf_pair_sum_in_chunks(
                                 flat_recon.tensors[i], indices, delta_recon,
                                 pairs[i][subset_index], int(counts[subset_index]), b_pair,
-                                qggmrf_params, chunk_function=pair_sum[i])
+                                qggmrf_params[i], chunk_function=pair_sum[i])
                 return delta_recon, prior_linear_part, prior_quadratic_part
             direction_results = _sharding.run_per_device(devices, direction_worker,
                                             executor=self._per_device_pool)
@@ -2387,7 +2401,7 @@ class TomographyModel(ParameterHandler):
                     indices = pixel_indices_per_device[i]
                     return _qggmrf.qggmrf_boundary_pair_sum(
                         flat_recon.tensors[i][indices, -1], halos['right'][i][indices],
-                        delta_recon_per_device[i][:, -1], delta_right[i], qggmrf_params)
+                        delta_recon_per_device[i][:, -1], delta_right[i], qggmrf_params[i])
                 boundary_devices = [i for i in range(num_devices - 1)
                                     if delta_right[i] is not None]
                 if boundary_devices:
@@ -2407,9 +2421,9 @@ class TomographyModel(ParameterHandler):
                 local_delta_sinogram = delta_sinogram.tensors[i]
                 if const_weights:
                     return lin_quad_const[i](error_sinogram.tensors[i], local_delta_sinogram,
-                                             fm_constant)
+                                             fm_constant[i])
                 return lin_quad_weighted[i](error_sinogram.tensors[i], local_delta_sinogram,
-                                            weights.tensors[i], fm_constant)
+                                            weights.tensors[i], fm_constant[i])
             forward_line_terms = _sharding.run_per_device(devices, lin_quad_worker,
                                           executor=self._per_device_pool)
             forward_linear = combine_on_lead(
@@ -2497,7 +2511,9 @@ class TomographyModel(ParameterHandler):
         subset_indices = draw.permutation(partition.shape[0])
 
         for index in subset_indices:
-            subset = partition[index]
+            # torch.compile compiles a view that starts inside a larger array separately, so each
+            # subset is copied.
+            subset = torch.as_tensor(partition[index]).clone()
             (flat_recon, error_sinogram, l1_for_subset, alpha_for_subset,
              delta_sumsq_subset) = vcd_subset_updater(flat_recon, error_sinogram, subset,
                                                       subset_index=index)

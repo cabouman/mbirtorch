@@ -420,7 +420,9 @@ def qggmrf_pair_sum_in_chunks(flat_recon, pixel_indices, delta, pairs, num_pairs
     chunk_size = min(num_rows, max(1, int(max_chunk_bytes) // bytes_per_pair))
     row_numbers = torch.arange(chunk_size, device=flat_recon.device)
     for start in range(0, num_pairs, chunk_size):
-        chunk_pairs = pairs[start:start + chunk_size]
+        # torch.compile compiles a view that starts inside a larger array separately, so each chunk
+        # is copied.
+        chunk_pairs = pairs[start:start + chunk_size].clone()
         if chunk_pairs.shape[0] < chunk_size:
             chunk_pairs = torch.cat((chunk_pairs, chunk_pairs[-1:].expand(
                 chunk_size - chunk_pairs.shape[0], 2)))
