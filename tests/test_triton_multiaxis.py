@@ -326,8 +326,8 @@ def test_multiaxis_back_kernel_outside_detector_rows(coeff_power, tol):
 @requires_cuda
 @pytest.mark.parametrize("coeff_power,tol", [(1, 1e-5), (2, 1e-4)])
 def test_multiaxis_back_kernel_outside_detector_channels(coeff_power, tol):
-    # The volume is twice as wide as the detector.  The kernel must skip the channels that
-    # do not exist on either side of the detector.
+    # The volume is twice as wide as the detector.  Many pixels therefore project to channels
+    # that do not exist, on both sides of the detector.
     model = _ma_model()
     num_rows, num_cols, num_slices = model.get_params('recon_shape')
     model.set_params(no_warning=True,
