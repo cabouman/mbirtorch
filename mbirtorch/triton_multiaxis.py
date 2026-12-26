@@ -440,7 +440,7 @@ def _multiaxis_forward_kernel(n_p_ptr, centers_ptr, m0_ptr,
     out_view_ptr = out_ptr + v * out_view_stride
     for tc in _tap_range(0, 2 * DET_CHANNEL_RADIUS + 1):
         # This applies the trapezoid rule in the channel direction.  The atomic add
-        # mask excludes taps outside the detector.
+        # mask excludes taps outside the detector and taps with zero weight.
         n_tap = centers + (tc - DET_CHANNEL_RADIUS)
         w_chan = tl.maximum((w_p_c + 1.0) / 2.0
                             - _tl_abs(n_p - n_tap.to(tl.float32)), 0.0)
@@ -452,8 +452,8 @@ def _multiaxis_forward_kernel(n_p_ptr, centers_ptr, m0_ptr,
         # Relaxed ordering made this kernel 1.7 to 1.8 times as fast on an H100 under Triton 3.8
         # and 3.9 (2026-11-27).
         tl.atomic_add(out_ptrs, w_chan[:, None] * det_col, sem="relaxed",
-                      mask=tile_mask & ((n_tap >= 0)
-                                        & (n_tap < num_channels))[:, None])
+                      mask=tile_mask & ((n_tap >= 0) & (n_tap < num_channels)
+                                        & (w_chan > 0.0))[:, None])
 
 
 @torch.compiler.disable
