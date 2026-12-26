@@ -308,6 +308,8 @@ class MemoryEstimateInputs:
     torch_projector_directions: tuple = ()
     # True when the back projection function adds each view batch into the running sum.
     back_adds_into_output: bool = False
+    # The number of rows that the VCD loop stores in its sinograms.  None means sino_rows.
+    vcd_sino_rows: int = None
 
     @property
     def n_devices(self):
@@ -350,6 +352,11 @@ def estimate_peak_device_bytes(plan):
 
     def sino_dev(i):
         return plan.view_blocks[i] * num_rows_dev * num_channels * _F32_BYTES
+
+    def vcd_sino_dev(i):
+        """This function returns the bytes of one sinogram that the VCD loop holds."""
+        rows = num_rows_dev if plan.vcd_sino_rows is None else int(plan.vcd_sino_rows)
+        return plan.view_blocks[i] * rows * num_channels * _F32_BYTES
 
     def recon_dev(i):
         return rows_recon * cols_recon * plan.slice_blocks[i] * _F32_BYTES
@@ -537,7 +544,7 @@ def estimate_peak_device_bytes(plan):
         """
         if not is_view_owner(i):
             return 0
-        return sino_dev(i) if n == 1 else 2 * sino_dev(i)
+        return vcd_sino_dev(i) if n == 1 else 2 * vcd_sino_dev(i)
 
     def forward_transferred_cylinders(i, num_pixels):
         """This function returns the bytes of the copied batches of cylinder arrays that a
@@ -625,10 +632,10 @@ def estimate_peak_device_bytes(plan):
     # in the Hessian step and releases it at the end of that step.
     def supplied_weights_term(i):
         """This function returns the bytes of the weights that the caller supplies."""
-        return sino_dev(i) if plan.weights_supplied else 0
+        return vcd_sino_dev(i) if plan.weights_supplied else 0
 
     persistent = {
-        'error sinogram': per_dev(sino_dev),
+        'error sinogram': per_dev(vcd_sino_dev),
         'weights': per_dev(supplied_weights_term),
         'flat recon': per_dev(recon_dev),
         'hessian diagonal': per_dev(recon_dev),
@@ -913,7 +920,7 @@ def estimate_peak_device_bytes(plan):
         dot_terms = [
             ('sinogram', per_dev(sino_dev)),
             ('weights', per_dev(supplied_weights_term)),
-            ('forward projection', per_dev(sino_dev)),
+            ('forward projection', per_dev(vcd_sino_dev)),
             ('dot product blocks', per_dev(
                 lambda i: 2 * sino_reduction_block(i))),
             ('init recon', per_dev(recon_dev)),
@@ -923,13 +930,13 @@ def estimate_peak_device_bytes(plan):
             ('weights', per_dev(supplied_weights_term)),
             # The projection is scaled by -alpha in place, and the sinogram is added to it.
             # The estimate therefore counts one array for the pair.
-            ('error sinogram', per_dev(sino_dev)),
+            ('error sinogram', per_dev(vcd_sino_dev)),
             ('init recon', per_dev(recon_dev)),
         ]
         scale_terms = [
             ('sinogram', per_dev(sino_dev)),
             ('weights', per_dev(supplied_weights_term)),
-            ('error sinogram', per_dev(sino_dev)),
+            ('error sinogram', per_dev(vcd_sino_dev)),
             ('init recon (x2, scaling)', per_dev(lambda i: 2 * recon_dev(i))),
         ]
         phases.append(_phase('initial dot products', dot_terms, n,
@@ -947,8 +954,8 @@ def estimate_peak_device_bytes(plan):
         p_hess = (plan.num_pixels_full if plan.hessian_masked
                   else plan.num_pixels_grid)
         hessian_held_arrays = [
-            ('error sinogram', per_dev(sino_dev)),
-            ('hessian weights', per_dev(sino_dev)),
+            ('error sinogram', per_dev(vcd_sino_dev)),
+            ('hessian weights', per_dev(vcd_sino_dev)),
             ('init recon', per_dev(recon_dev)),
         ]
         phases.extend(back_phases('hessian diagonal', hessian_held_arrays,
@@ -957,8 +964,8 @@ def estimate_peak_device_bytes(plan):
             # The scatter holds the cylinder arrays and the volume of zeros at once.  For
             # this reason, it is a separate step from the back projection loop.
             scatter_terms = [
-                ('error sinogram', per_dev(sino_dev)),
-                ('hessian weights', per_dev(sino_dev)),
+                ('error sinogram', per_dev(vcd_sino_dev)),
+                ('hessian weights', per_dev(vcd_sino_dev)),
                 ('init recon', per_dev(recon_dev)),
                 ('hessian cylinders', per_dev(lambda i: cyl(i, p_hess))),
                 ('hessian scatter volume', per_dev(recon_dev)),
@@ -1015,7 +1022,7 @@ def estimate_peak_device_bytes(plan):
             # back_phases below builds the two steps of the back projection and their terms.
             'back projection': [
                 ('weighted error sinogram', per_dev(
-                    lambda i: sino_dev(i) if plan.weights_supplied else 0)),
+                    lambda i: vcd_sino_dev(i) if plan.weights_supplied else 0)),
             ],
             # The prior runs after the back projection.  The output of the back projection
             # becomes the forward model gradient.
@@ -1028,12 +1035,12 @@ def estimate_peak_device_bytes(plan):
             'delta forward projection': [
                 ('update direction', per_dev(
                     lambda i: (2 if plan.positivity else 1) * cyl(i, p_sub))),
-                ('delta sinogram', per_dev(sino_dev)),
+                ('delta sinogram', per_dev(vcd_sino_dev)),
                 # This is the second output block of a forward projection on several
                 # devices, as described in forward_fixed.  With positivity, the update
                 # projects a second delta while it holds the first.
                 ('forward assembly', per_dev(
-                    lambda i: sino_dev(i) if n > 1 and is_view_owner(i) else 0)),
+                    lambda i: vcd_sino_dev(i) if n > 1 and is_view_owner(i) else 0)),
                 ('transferred cylinders', per_dev(
                     lambda i: forward_transferred_cylinders(i, p_sub))),
                 ('forward block', per_dev(lambda i: forward_block(i, p_sub))),
@@ -1042,7 +1049,7 @@ def estimate_peak_device_bytes(plan):
             'state application': [
                 ('direction and scaled direction',
                  per_dev(lambda i: APPLY_CYLINDERS * cyl(i, p_sub))),
-                ('delta sinogram', per_dev(sino_dev)),
+                ('delta sinogram', per_dev(vcd_sino_dev)),
             ],
         }
         loop_base_terms = constant_terms + list(persistent.items())
@@ -1139,6 +1146,7 @@ def plan_from_model(model, devices, workload='recon', partition_sequence=None,
     num_pixels_grid = recon_shape[0] * recon_shape[1]
 
     view_batch_bytes = None if denoising else _model_view_batch_bytes(model, len(devices))
+    kernel_order = None if denoising else model.projector_functions.kernel_order()
 
     return MemoryEstimateInputs(
         sinogram_shape=sinogram_shape,
@@ -1172,6 +1180,7 @@ def plan_from_model(model, devices, workload='recon', partition_sequence=None,
                                else torch_projector_directions(model)),
         back_adds_into_output=(not denoising and bool(getattr(
             model._view_batch_bodies()[1], '_adds_into_output', False))),
+        vcd_sino_rows=None if kernel_order is None else kernel_order.stored_rows,
     )
 
 

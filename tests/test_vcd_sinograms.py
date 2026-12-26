@@ -14,6 +14,7 @@ import torch
 import mbirtorch
 from mbirtorch import _sharding
 from mbirtorch.cone_beam import _cone_back_view_batch, _cone_forward_view_batch
+from mbirtorch.projectors import KernelOrder, Projectors
 
 DEVICES = [
     pytest.param(['cpu'], id='cpu'),
@@ -61,13 +62,6 @@ def _cone_model(shape=(9, 7, 8), devices=('cpu',)):
     return model
 
 
-def _on_each_tensor(function, array):
-    """This function applies ``function`` to a tensor, or to every tensor of a Shards."""
-    if isinstance(array, _sharding.Shards):
-        return _sharding.Shards([function(t) for t in array.tensors], array.placement)
-    return function(array)
-
-
 def _tensors(array):
     return array.tensors if isinstance(array, _sharding.Shards) else [array]
 
@@ -88,7 +82,7 @@ def test_projections_accept_the_order_of_the_kernels(num_rows, devices):
     generator = torch.Generator().manual_seed(0)
 
     sinogram = model._shard_sinogram(torch.rand(shape, generator=generator))
-    stored = _on_each_tensor(kernel_order.stored_copy, sinogram)
+    stored = _sharding.on_each_tensor(kernel_order.stored_copy, sinogram)
     usual = model._gather_recon(model.sparse_back_project(sinogram, indices))
     new = model._gather_recon(
         model.sparse_back_project(stored, indices, kernel_order=kernel_order))
@@ -101,7 +95,7 @@ def test_projections_accept_the_order_of_the_kernels(num_rows, devices):
     for tensor in _tensors(stored):
         assert tensor.shape[1:] == (8, 16 if num_rows < 17 else 144)
         assert not tensor[:, :, num_rows:].any()
-    new = model._gather_sinogram(_on_each_tensor(kernel_order.usual_view, stored))
+    new = model._gather_sinogram(_sharding.on_each_tensor(kernel_order.usual_view, stored))
     assert _rel_max(new, usual) <= 1e-5
 
 
@@ -111,6 +105,166 @@ def test_kernel_order_needs_both_kernels():
     model._view_batch_bodies = lambda: (_forward_with_kernel_order, _cone_back_view_batch)
     model.create_projectors()
     assert model.projector_functions.kernel_order() is None
+
+
+def test_stored_sinogram_behind_a_view():
+    kernel_order = KernelOrder(num_rows=7, num_channels=8)
+    sinogram = torch.rand((9, 7, 8))
+    stored = kernel_order.stored_copy(sinogram)
+    view = kernel_order.usual_view(stored)
+    assert torch.equal(view, sinogram)
+    # The method finds the memory behind a view of all views and of a block of views.
+    assert kernel_order.stored_behind(view).data_ptr() == stored.data_ptr()
+    assert torch.equal(kernel_order.stored_behind(view[2:5]), stored[2:5])
+    # These arrays have another order, another type, or other values in the extra rows.
+    assert kernel_order.stored_behind(sinogram) is None
+    assert kernel_order.stored_behind(view.double()) is None
+    stored[-1, -1, -1] = 1
+    assert kernel_order.stored_behind(view) is None
+    with pytest.raises(ValueError, match='expects'):
+        kernel_order.stored_copy(sinogram[:, :, :1])
+
+
+# ── VCD with its sinograms in the order of the kernels ───────────────────────
+def _phantom_sinogram_and_weights(shape):
+    """This function returns a random volume, its sinogram, and random weights."""
+    rng = np.random.default_rng(0)
+    model = _cone_model(shape)
+    phantom = rng.random(model.get_params('recon_shape'), dtype=np.float32)
+    return phantom, model.forward_project(phantom), 0.5 + rng.random(shape, dtype=np.float32)
+
+
+def _in_both_orders(run, monkeypatch, shape=(9, 7, 8), devices=('cpu',), **params):
+    """This function calls ``run`` with a model whose VCD loop holds its sinograms in the usual
+    order, and with a model whose loop holds them in the order of the kernels.  It returns the
+    largest relative difference between the arrays in the two results."""
+    results = []
+    for usual_order in (True, False):
+        with monkeypatch.context() as patch:
+            if usual_order:
+                patch.setattr(Projectors, 'kernel_order', lambda self: None)
+            model = _cone_model(shape, devices)
+            model.set_params(no_warning=True, **params)
+            results.append(run(model))
+    return max(_rel_max(new, usual) for usual, new in zip(*results))
+
+
+def _arrays_of(recon, recon_dict):
+    return [recon] + [np.array(recon_dict['recon_params'][name])
+                      for name in ('fm_rmse', 'alpha_values')]
+
+
+OPTIONS = dict(stop_threshold_change_pct=0, print_logs=False, logfile_path=None)
+
+
+@pytest.mark.parametrize('devices', DEVICES)
+@pytest.mark.parametrize('case', ['weighted', 'unweighted', 'positivity', 'prox_map'])
+def test_vcd_gives_the_same_recon_in_both_orders(case, devices, monkeypatch):
+    phantom, sinogram, weights = _phantom_sinogram_and_weights((9, 7, 8))
+
+    def run(model):
+        rng = np.random.default_rng(5)
+        if case == 'prox_map':
+            return _arrays_of(*model.prox_map(0.9 * phantom, sinogram, sigma_prox=0.5,
+                                              weights=weights, max_iterations=3, rng=rng,
+                                              **OPTIONS))
+        return _arrays_of(*model.recon(sinogram, weights=None if case == 'unweighted' else weights,
+                                       max_iterations=4, rng=rng, **OPTIONS))
+    assert _in_both_orders(run, monkeypatch, devices=devices,
+                           positivity_flag=case == 'positivity') <= 1e-5
+
+
+def test_vcd_in_the_order_of_the_kernels_with_a_shard_without_views(monkeypatch):
+    shape = (3, 7, 8)
+    _, sinogram, weights = _phantom_sinogram_and_weights(shape)
+
+    def run(model):
+        return _arrays_of(*model.recon(sinogram, weights=weights, max_iterations=4,
+                                       rng=np.random.default_rng(5), **OPTIONS))
+    assert _in_both_orders(run, monkeypatch, shape, ['cpu'] * 4) <= 1e-5
+
+
+@pytest.fixture
+def copied_sinograms(monkeypatch):
+    """This fixture returns a list that gets the shape of every array that is copied into the
+    order of the kernels."""
+    shapes, stored_copy = [], KernelOrder.stored_copy
+
+    def recording_copy(self, sinogram):
+        shapes.append(tuple(sinogram.shape))
+        return stored_copy(self, sinogram)
+    monkeypatch.setattr(KernelOrder, 'stored_copy', recording_copy)
+    return shapes
+
+
+@pytest.mark.parametrize('devices', DEVICES)
+def test_vcd_loop_copies_no_sinogram(devices, monkeypatch, copied_sinograms):
+    # A projection copies the sinogram if it gets no kernel_order.
+    _, sinogram, weights = _phantom_sinogram_and_weights((9, 7, 8))
+    model = _cone_model(devices=devices)
+    iterate, orders = model.vcd_partition_iterator, []
+
+    def recording(project):
+        def recording_projection(*args, **kwargs):
+            orders.append(kwargs['kernel_order'])
+            return project(*args, **kwargs)
+        return recording_projection
+
+    def checking_iterator(*args, **kwargs):
+        orders.clear()
+        result = iterate(*args, **kwargs)
+        assert orders and None not in orders
+        return result
+    for name in ('sparse_forward_project_view_range', 'sparse_back_project_view_range'):
+        monkeypatch.setattr(Projectors, name, recording(getattr(Projectors, name)))
+    monkeypatch.setattr(model, 'vcd_partition_iterator', checking_iterator)
+
+    model.recon(sinogram, weights=weights, max_iterations=4, **OPTIONS)
+    # Before the loop, the recon copies the weights once on each device.
+    assert len(copied_sinograms) == len(devices)
+
+
+@pytest.mark.parametrize('devices', DEVICES)
+def test_vcd_continues_an_earlier_run_without_a_copy(devices, monkeypatch, copied_sinograms):
+    # The prepared weights and the error sinogram of the earlier run are already in the order of
+    # the kernels.
+    _, sinogram, weights = _phantom_sinogram_and_weights((9, 7, 8))
+
+    def run(model):
+        sino, sino_weights = model.prepare_sino_for_devices(sinogram, weights)
+        copied_sinograms.clear()
+        rng = np.random.default_rng(5)
+        _, _, _, partitions, sequence, _, _ = model.initialize_recon(
+            sino, sino_weights, max_iterations=4, print_logs=False, logfile_path=None, rng=rng)
+        recon, _, saved = model._vcd_recon(sino, partitions, sequence[:2], 0, weights=sino_weights,
+                                           return_checkpoint=True, rng=rng)
+        recon, _ = model._vcd_recon(sino, partitions, sequence[2:], 0, weights=sino_weights,
+                                    init_recon=model._gather_recon(recon),
+                                    init_error_sinogram=saved['error_sinogram'],
+                                    fm_hessian=saved['fm_hessian'], rng=rng)
+        assert not copied_sinograms
+        assert np.array_equal(model._gather_sinogram(sino_weights), weights)
+        return [model._gather_recon(recon)]
+    assert _in_both_orders(run, monkeypatch, devices=devices) <= 1e-5
+
+
+def test_vcd_uses_the_memory_of_prepared_weights():
+    # The memory check subtracts the caller's weights only if the loop uses their memory.
+    model = _cone_model((9, 7, 8))
+    weights = torch.ones((9, 7, 8))
+    _, prepared_weights = model.prepare_sino_for_devices(weights, weights)
+    assert model._vcd_uses_memory_of(prepared_weights)
+    assert not model._vcd_uses_memory_of(weights)
+
+
+def test_memory_estimate_counts_the_stored_rows():
+    # The kernels store 16 rows for a detector with 7 rows.
+    model = _cone_model((9, 7, 8))
+    weights = np.ones((9, 7, 8), dtype=np.float32)
+    estimate = model._estimate_memory(devices=[torch.device('cpu')], workload='recon',
+                                      weights=weights)
+    loop_terms = dict(estimate.phases[-1].terms)
+    assert loop_terms['error sinogram'] == loop_terms['weights'] == [9 * 16 * 8 * 4]
 
 
 # ── the array of ones of an unweighted reconstruction ────────────────────────

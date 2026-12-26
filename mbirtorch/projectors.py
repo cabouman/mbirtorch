@@ -211,12 +211,40 @@ class KernelOrder:
         return torch.zeros((int(num_views), self.num_channels, self.stored_rows), dtype=_F32,
                            device=device)
 
+    def stored(self, sinogram):
+        """This method returns a sinogram in this order.  ``sinogram`` has the shape
+        (views, rows, channels).
+
+        If ``sinogram`` is a view from :meth:`usual_view`, the method returns the stored sinogram
+        of this view.  Otherwise, the method makes a copy."""
+        stored = self.stored_behind(sinogram)
+        return self.stored_copy(sinogram) if stored is None else stored
+
     def stored_copy(self, sinogram):
         """This method returns a copy of a sinogram that is stored in this order.  ``sinogram``
         has the shape (views, rows, channels)."""
+        if tuple(sinogram.shape[1:]) != (self.num_rows, self.num_channels):
+            raise ValueError(
+                f'The sinogram or weights array has the shape {tuple(sinogram.shape)}, but the '
+                f'model expects (views, {self.num_rows}, {self.num_channels}).')
         stored = self.zeros(sinogram.shape[0], sinogram.device)
         self.usual_view(stored).copy_(sinogram)
         return stored
+
+    def stored_behind(self, sinogram):
+        """This method returns the stored sinogram of a view from :meth:`usual_view`.  The method
+        returns None if ``sinogram`` is not such a view."""
+        shape = (sinogram.shape[0], self.num_channels, self.stored_rows)
+        strides = (self.num_channels * self.stored_rows, self.stored_rows, 1)
+        start = sinogram.storage_offset()
+        end_bytes = (start + shape[0] * strides[0]) * sinogram.element_size()
+        if (sinogram.dtype != _F32
+                or tuple(sinogram.shape[1:]) != (self.num_rows, self.num_channels)
+                or tuple(sinogram.stride()) != (strides[0], strides[2], strides[1])
+                or sinogram.untyped_storage().nbytes() < end_bytes):
+            return None
+        stored = sinogram.as_strided(shape, strides, start)
+        return None if stored[:, :, self.num_rows:].any() else stored
 
     def usual_view(self, stored):
         """This method returns a view of ``stored`` with the shape (views, rows, channels).
@@ -306,7 +334,7 @@ class Projectors:
     def kernel_order(self):
         """This method returns the :class:`KernelOrder` of the projection functions, or None if
         one of them accepts only sinograms with the shape (views, rows, channels)."""
-        bodies = (self._fwd_body_per_dev[0], self._back_body_per_dev[0])
+        bodies = self.model._view_batch_bodies()
         if not all(getattr(body, '_accepts_kernel_order', False) for body in bodies):
             return None
         _, num_rows, num_channels = self.model.get_params('sinogram_shape')
