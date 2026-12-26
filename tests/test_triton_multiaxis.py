@@ -440,6 +440,27 @@ def test_multiaxis_forward_kernel_parity(variant):
 
 
 @requires_cuda
+@pytest.mark.parametrize("slice_start,num_cols", [(5, 1), (4, 3), (11, 4)])
+def test_multiaxis_forward_kernel_slice_range(slice_start, num_cols):
+    # No slice of the range reaches the first detector row.  The kernel reads no voxel outside
+    # the range, so this row must be exactly zero.  The volume has 13 slices, so the last two
+    # columns of the third case are padding.
+    model = _ma_model()
+    _, pixel_indices, view_params, args = _body_inputs(model)
+    assert args['num_slices'] == 13
+    values = _voxel_values(model, pixel_indices, num_cols=num_cols)
+    reference = _multiaxis_forward_view_batch(values, pixel_indices, view_params,
+                                              slice_start=slice_start, **args)
+    kernel_out = _multiaxis_forward_view_batch_triton(values, pixel_indices,
+                                                      view_params,
+                                                      slice_start=slice_start,
+                                                      **args)
+    assert not bool(reference[:, 0].any())
+    assert not bool(kernel_out[:, 0].any())
+    assert _rel_max(kernel_out, reference) <= 1e-5
+
+
+@requires_cuda
 def test_multiaxis_forward_torch_function_adds_into_a_stored_sinogram():
     # At this elevation, too many slices contribute to one detector row, so the wrapper calls
     # the torch function.  The result must still go into the stored sinogram.
