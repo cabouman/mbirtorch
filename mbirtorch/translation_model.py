@@ -144,6 +144,12 @@ def _translation_forward_view_batch(values, pixel_indices, view_params_batch,
     return acc.permute(0, 2, 1)
 
 
+# With the geometry values as tensors, torch.compile stores two more arrays of full size in this
+# function, and its peak memory doubles.  This function therefore gets the geometry values as
+# floats.  A new distance or detector offset can then make torch compile it again.
+_translation_forward_view_batch._mbirtorch_float_geometry = True
+
+
 def _translation_back_view_batch(sino_batch, pixel_indices, view_params_batch,
                                  num_rows_r, num_channels, num_recon_rows,
                                  num_recon_cols, num_slices, delta_voxel,

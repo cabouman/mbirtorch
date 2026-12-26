@@ -120,6 +120,8 @@ def maybe_compile(fn, enabled, instance_key=None):
             return out
 
     guarded.__name__ = f"compiled_{fn.__name__}"
+    # Projectors._geometry_args reads this attribute of the compiled function.
+    guarded._mbirtorch_float_geometry = getattr(fn, '_mbirtorch_float_geometry', False)
     _COMPILE_CACHE[cache_key] = guarded
     return guarded
 
@@ -354,9 +356,11 @@ class Projectors:
 
         If torch compiles ``body``, the method returns each float as a one-element tensor on
         ``device``.  torch.compile compiles a function again for a new Python float, but not for a
-        new value in a tensor."""
+        new value in a tensor.  A function with the attribute ``_mbirtorch_float_geometry`` gets
+        the floats."""
         args = self.model._view_batch_args()
-        if not self.model.compile_enabled or getattr(body, '_mbirtorch_no_compile', False):
+        if (not self.model.compile_enabled or getattr(body, '_mbirtorch_no_compile', False)
+                or getattr(body, '_mbirtorch_float_geometry', False)):
             return args
         for name, value in args.items():
             if isinstance(value, float):
