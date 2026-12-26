@@ -150,18 +150,17 @@ def _multiaxis_back_kernel(n_p_ptr, centers_ptr, m0_ptr,
         m = m0[:, None] + slope * k[None, :]                 # (BLOCK_P, BLOCK_L)
         m_center = _tl_floor(m + 0.5)                        # Ties carry zero weight.
         # The center is clamped so that every row tap stays within the rows of its channel.  The
-        # clamp comes before the conversions to int in the tap loop, because float to int
-        # conversion is undefined outside the int32 range.
+        # clamp comes before the integer conversion, because conversion from float to int is
+        # undefined outside the int32 range.
         m_center = tl.minimum(tl.maximum(m_center, -1.0 - DET_ROW_RADIUS),
                               num_rows_f + DET_ROW_RADIUS)
+        m_dist = m - m_center
+        center_row = m_center.to(tl.int32)
         sino_view_ptr = sino_ptr + v.to(tl.int64) * sino_view_stride
 
-        for tr in _tap_range(0, 2 * DET_ROW_RADIUS + 1):
-            m_tap = m_center + (tr - DET_ROW_RADIUS)
-            m_row = m_tap.to(tl.int32) + FIRST_ROW
+        for tr in _tap_range(-DET_ROW_RADIUS, DET_ROW_RADIUS + 1):
             # In the vertical trapezoid rule, the footprint sets the width, and l_max_r caps it.
-            w_row = tl.maximum((w_p_r + 1.0) / 2.0
-                               - _tl_abs(m - m_tap), 0.0)
+            w_row = tl.maximum((w_p_r + 1.0) / 2.0 - _tl_abs(m_dist - tr), 0.0)
             w_row = tl.minimum(w_row, l_max_r)
             if COEFF_POWER == 2:
                 w_row = w_row * w_row
@@ -183,8 +182,8 @@ def _multiaxis_back_kernel(n_p_ptr, centers_ptr, m0_ptr,
                 n_chan = tl.minimum(tl.maximum(n_tap, 0), num_channels - 1)
                 # The sinogram views are in channel-major order, so the row axis is contiguous.
                 chan_ptr = sino_view_ptr + n_chan.to(tl.int64) * row_stride
-                vals = tl.load(chan_ptr[:, None] + m_row, mask=tile_mask,
-                               other=0.0)
+                vals = tl.load((chan_ptr[:, None] + center_row) + (FIRST_ROW + tr),
+                               mask=tile_mask, other=0.0)
                 row_vals = row_vals + w_chan[:, None] * vals
             acc = acc + w_row * row_vals
 
