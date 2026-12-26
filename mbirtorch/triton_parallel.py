@@ -119,24 +119,23 @@ def _parallel_back_kernel(n_p_ptr, centers_ptr, w_p_c_ptr, weight_scale_ptr,
         weight_scale = tl.load(weight_scale_ptr + v)
         clip = tl.minimum(w_p_c, 1.0)
         sino_view_ptr = sino_ptr + v.to(tl.int64) * sino_view_stride
+        n_dist = n_p - centers.to(tl.float32)
 
-        for tc in _tap_range(0, 2 * DET_CHANNEL_RADIUS + 1):
-            # The weight is zero where the tap falls off the detector.  The
-            # index is then clamped to the detector.
-            n_tap = centers + (tc - DET_CHANNEL_RADIUS)
-            w_chan = tl.maximum((w_p_c + 1.0) / 2.0
-                                - _tl_abs(n_p - n_tap.to(tl.float32)), 0.0)
+        for tc in _tap_range(-DET_CHANNEL_RADIUS, DET_CHANNEL_RADIUS + 1):
+            w_chan = tl.maximum((w_p_c + 1.0) / 2.0 - _tl_abs(n_dist - tc), 0.0)
             w_chan = tl.minimum(w_chan, clip) * weight_scale
-            w_chan = tl.where((n_tap >= 0) & (n_tap < num_channels),
-                              w_chan, 0.0)
+            # The load mask skips channels outside the detector and channels with
+            # zero weight.  A negative index is a large number as an unsigned
+            # integer, so one comparison tests both ends of the detector.
+            n_tap = centers + tc
+            live = (n_tap.to(tl.uint32) < num_channels) & (w_chan > 0.0)
             if COEFF_POWER == 2:
                 w_chan = w_chan * w_chan
-            n_chan = tl.minimum(tl.maximum(n_tap, 0), num_channels - 1)
             # The views are channel major.  As a result, the row axis is
             # contiguous, and each tile reads memory with unit stride.
-            row_ptr = sino_view_ptr + n_chan.to(tl.int64) * row_stride
-            vals = tl.load(row_ptr[:, None] + r_offs[None, :], mask=tile_mask,
-                           other=0.0)
+            row_ptr = sino_view_ptr + n_tap.to(tl.int64) * row_stride
+            vals = tl.load(row_ptr[:, None] + r_offs[None, :],
+                           mask=tile_mask & live[:, None], other=0.0)
             acc = acc + w_chan[:, None] * vals
 
     out_ptrs = (out_ptr + p_offs.to(tl.int64)[:, None] * num_band_rows
