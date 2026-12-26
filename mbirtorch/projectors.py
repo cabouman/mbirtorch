@@ -8,6 +8,7 @@ kernel states its own memory cost per view in its ``_view_batch_cost`` attribute
 """
 
 import logging
+import math
 import os
 import threading
 
@@ -428,8 +429,13 @@ class Projectors:
         # With accumulate_into, every batch is added, including the first, because the block
         # already holds the results of earlier calls.
         adding = out is not None
-        if kernel_order is not None and out is None:
-            out = kernel_order.zeros(v1 - v0, band_values.device)
+        if kernel_order is not None:
+            if out is None:
+                out = kernel_order.zeros(v1 - v0, band_values.device)
+            # The whole output exists while each batch computes its geometry arrays.  Batches of
+            # equal size keep the largest of these arrays small.
+            num_batches = max(1, math.ceil((v1 - v0) / vb_size))
+            vb_size = max(1, math.ceil((v1 - v0) / num_batches))
         for v in range(v0, v1, vb_size):
             view_params_batch = view_params[v:min(v + vb_size, v1)]
             if kernel_order is not None:

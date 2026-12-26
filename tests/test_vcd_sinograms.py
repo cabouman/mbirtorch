@@ -99,6 +99,30 @@ def test_projections_accept_the_order_of_the_kernels(num_rows, devices):
     assert _rel_max(new, usual) <= 1e-5
 
 
+def test_view_batches_in_the_order_of_the_kernels_have_equal_size():
+    # The output exists during every batch.  A batch of 8 views and a batch of 2 views would then
+    # need more memory than two batches of 5 views.
+    model, batch_sizes = _cone_model((10, 7, 8)), []
+
+    def recording_forward(values, pixel_indices, view_params, **kwargs):
+        batch_sizes.append(len(view_params))
+        return _forward_with_kernel_order(values, pixel_indices, view_params, **kwargs)
+    recording_forward._accepts_kernel_order = True
+    recording_forward._mbirtorch_no_compile = True
+    model._view_batch_bodies = lambda: (recording_forward, _back_with_kernel_order)
+    model.view_batch_size = 8
+    model.create_projectors()
+    kernel_order = model.projector_functions.kernel_order()
+    indices = model.full_indices_device()
+    values = torch.rand((len(indices), model.get_params('recon_shape')[2]),
+                        generator=torch.Generator().manual_seed(0))
+
+    stored = model.sparse_forward_project(values, indices, kernel_order=kernel_order)
+    assert batch_sizes == [5, 5]
+    usual = model.sparse_forward_project(values, indices)
+    assert _rel_max(kernel_order.usual_view(stored).numpy(), usual.numpy()) <= 1e-5
+
+
 def test_kernel_order_needs_both_kernels():
     # The torch projection functions accept only the usual order.
     model = _cone_model()
