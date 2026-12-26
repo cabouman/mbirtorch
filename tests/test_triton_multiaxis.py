@@ -323,6 +323,25 @@ def test_multiaxis_back_kernel_outside_detector_rows(coeff_power, tol):
     assert _rel_max(kernel_out, reference) <= tol
 
 
+@requires_cuda
+@pytest.mark.parametrize("coeff_power,tol", [(1, 1e-5), (2, 1e-4)])
+def test_multiaxis_back_kernel_outside_detector_channels(coeff_power, tol):
+    # The volume is twice as wide as the detector.  The kernel must skip the channels that
+    # do not exist on either side of the detector.
+    model = _ma_model()
+    num_rows, num_cols, num_slices = model.get_params('recon_shape')
+    model.set_params(no_warning=True,
+                     recon_shape=(2 * num_rows, 2 * num_cols, num_slices))
+    sinogram, pixel_indices, view_params, args = _body_inputs(model)
+    reference = _multiaxis_back_view_batch(sinogram, pixel_indices, view_params,
+                                           coeff_power=coeff_power, **args)
+    kernel_out = _multiaxis_back_view_batch_triton(sinogram, pixel_indices,
+                                                   view_params,
+                                                   coeff_power=coeff_power,
+                                                   **args)
+    assert _rel_max(kernel_out, reference) <= tol
+
+
 # The shapes the forward COVERAGE tests use.  A thin voxel slice pitch against
 # the detector row pitch lowers the slice-to-row slope without touching the
 # vertical footprint, which is exactly what makes more slices reach one row
