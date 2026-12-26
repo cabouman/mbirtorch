@@ -83,10 +83,17 @@ Optional GPU kernels
 
 The projection functions above run on any device.  On CUDA, a geometry can also provide
 hand-written kernels in `Triton <https://triton-lang.org>`__, which compiles GPU kernels from
-Python at import time.  A kernel wrapper has the same signature as the projection function it
+Python at import time.  A kernel wrapper accepts all arguments of the projection function it
 replaces, so the driver runs both kinds without change.  Parallel beam, cone beam, and multi-axis
 parallel beam each have a forward and a back kernel, in ``triton_parallel.py``,
 ``triton_cone.py``, and ``triton_multiaxis.py``.  Translation has none.
+
+The kernels store a sinogram in another order than the rest of the code, so that neighboring
+detector rows are adjacent in memory.  The class ``KernelOrder`` in ``projectors.py`` describes
+this order.  A pair of kernels can offer its order to the reconstruction through the attribute
+``_kernel_order``.  The kernels then accept the additional argument ``kernel_order``.  If it is
+given, the kernels read and write sinograms in this order, and the reconstruction needs no copy
+of the sinogram for each projection.
 
 A kernel is used only after two checks pass, both in ``kernel_availability.py``.  Once per
 process, a small Triton kernel is compiled and run to confirm that Triton works on the machine.

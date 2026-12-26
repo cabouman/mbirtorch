@@ -380,6 +380,28 @@ def test_parallel_back_kernel_selects_rows_of_a_stored_sinogram(row_start, num_r
 
 
 @requires_cuda
+def test_parallel_back_kernel_with_more_than_2_31_values_in_a_batch():
+    # The first values of neighboring views are 2**30 values apart, so the offset of the third
+    # view does not fit in a 32-bit integer.
+    model = _parallel_model(shape=(3, 41, 7))
+    sinogram, pixel_indices, view_params, args = _body_inputs(model)
+    kernel_order = _parallel_kernel_order(41, 7, det_row_radius=0)
+    stored = kernel_order.stored_copy(sinogram)
+    expected = _parallel_back_view_batch_triton(stored, pixel_indices, view_params,
+                                                kernel_order=kernel_order, **args)
+    num_values = 2 * 2 ** 30 + stored[0].numel()
+    torch.cuda.empty_cache()
+    if torch.cuda.mem_get_info(stored.device)[0] < 4 * num_values:
+        pytest.skip("this test needs 8.6 GB of free GPU memory")
+    distant_views = torch.empty(num_values, device=stored.device).as_strided(
+        stored.shape, (2 ** 30, kernel_order.stored_rows, 1))
+    distant_views.copy_(stored)
+    out = _parallel_back_view_batch_triton(distant_views, pixel_indices, view_params,
+                                           kernel_order=kernel_order, **args)
+    assert torch.equal(out, expected)
+
+
+@requires_cuda
 @pytest.mark.parametrize("sorted_forward", ["0", "1"])
 def test_parallel_forward_kernels_add_into_a_stored_sinogram(sorted_forward, monkeypatch):
     monkeypatch.setenv("MBIRTORCH_SORTED_FORWARD", sorted_forward)

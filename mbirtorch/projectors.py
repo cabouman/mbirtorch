@@ -279,7 +279,7 @@ class Projectors:
     The geometry enters only through the projection functions of the model, which
     ``_view_batch_bodies`` and ``_view_batch_args`` supply.  The forward and back projections
     compute the same centers for each (view, pixel) pair.  As a result, the two projections
-    are exact adjoints.
+    are adjoints of each other up to rounding.
     """
 
     # The limit on the bytes of the (Vb, P, cols) temporary arrays of a torch projection

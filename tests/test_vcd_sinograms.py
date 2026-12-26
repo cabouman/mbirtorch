@@ -92,6 +92,8 @@ def _small_model(shape=(9, 7, 8), devices=('cpu',), geometry='cone'):
         model = mbirtorch.ParallelBeamModel(shape, angles, compile_mode='off')
     if devices[0] == 'cpu':
         model._view_batch_bodies = lambda: FUNCTIONS[geometry]
+    # On several devices, a projection then needs several batches of pixels or bands of slices.
+    model.forward_project_pixel_batch, model.back_project_slice_band = 9, 3
     model.configure_devices(devices=list(devices))
     model.set_params(no_warning=True, verbose=0, granularity=[1, 4, 8],
                      partition_sequence=[0, 1, 2, 2])
@@ -108,6 +110,7 @@ def _rel_max(out, ref):
 
 # ── the projections in the order of the kernels ──────────────────────────────
 @pytest.mark.parametrize('devices', DEVICES)
+@pytest.mark.parametrize('view_batch_size', [None, 4])
 @pytest.mark.parametrize('geometry,num_rows,stored_rows', [
     # The back kernels of cone beam and of multiaxis parallel beam need three rows of zeros on
     # each side of the detector rows.  They store 16 rows before the first detector row.
@@ -115,9 +118,12 @@ def _rel_max(out, ref):
     ('multiaxis', 7, 32), ('multiaxis', 136, 160),
     # The kernels of ordinary parallel beam only need a multiple of 16 rows.
     ('parallel', 7, 16), ('parallel', 16, 16), ('parallel', 136, 144)])
-def test_projections_accept_the_order_of_the_kernels(geometry, num_rows, stored_rows, devices):
+def test_projections_accept_the_order_of_the_kernels(geometry, num_rows, stored_rows,
+                                                     view_batch_size, devices):
     shape = (9, num_rows, 8)
     model = _small_model(shape, devices, geometry)
+    # With several batches, a write beyond the views of one batch changes the views of another.
+    model.view_batch_size = view_batch_size
     kernel_order = model.projector_functions.kernel_order()
     indices = model.full_indices_device()
     generator = torch.Generator().manual_seed(0)
@@ -183,6 +189,18 @@ def test_vcd_keeps_the_usual_order_for_few_detector_rows(geometry, num_rows, has
     kernel_order = _small_model((9, num_rows, 8),
                                 geometry=geometry).projector_functions.kernel_order()
     assert (kernel_order is not None) == has_order
+
+
+@pytest.mark.parametrize('order_function', [_cone_kernel_order, _multiaxis_kernel_order])
+@pytest.mark.parametrize('radius', [0, 1, 2, 7, 8])
+@pytest.mark.parametrize('num_rows', [1, 15, 16, 29])
+def test_back_kernels_read_only_stored_rows(num_rows, radius, order_function):
+    # A back kernel limits the center row to the range from -1 - radius to num_rows + radius.  It
+    # reads ``radius`` rows on each side of the center row.
+    kernel_order = order_function(num_rows, 8, radius)
+    first, last = -1 - 2 * radius, num_rows + 2 * radius
+    assert kernel_order.first_row + first >= 0
+    assert kernel_order.first_row + last < kernel_order.stored_rows
 
 
 @pytest.mark.parametrize('row_margin', [1, 3, 17])
