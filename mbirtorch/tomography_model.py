@@ -10,6 +10,7 @@ must not be changed.
 import concurrent.futures
 import contextlib
 import datetime
+import inspect
 import io
 import math
 import os
@@ -1388,10 +1389,15 @@ class TomographyModel(ParameterHandler):
         In the order of the kernels, no projection copies a sinogram, but the rows of zeros need
         memory.  The loop uses this order only if the estimated peak memory fits on the devices.
         The choice of the devices does not depend on the order, so every reconstruction that fits
-        in memory with the usual shape still runs.  ``call_arrays`` are the arguments of
-        :meth:`_estimate_memory` that describe the reconstruction."""
+        in memory with the usual shape still runs.  The method also returns None if a subclass
+        replaces a method of the loop by a method without the argument ``kernel_order``.
+        ``call_arrays`` are the arguments of :meth:`_estimate_memory` that describe the
+        reconstruction."""
         kernel_order = self.projector_functions.kernel_order()
-        if kernel_order is None:
+        methods = (self.sparse_forward_project, self.sparse_back_project,
+                   self.create_vcd_subset_updater)
+        if kernel_order is None or any('kernel_order' not in inspect.signature(method).parameters
+                                       for method in methods):
             return None
         estimate = self._estimate_memory(kernel_order=kernel_order, **call_arrays)
         fits, _rows = self._layout_capacity(self.sino_placement.devices, estimate, call_arrays,
@@ -2754,9 +2760,10 @@ class TomographyModel(ParameterHandler):
                                              self.sino_placement)
         stored_error = self._as_shards(stored_error, self.sino_placement)
 
+        # A subclass may replace this method by a method without the argument kernel_order.
+        order = {} if kernel_order is None else {'kernel_order': kernel_order}
         vcd_subset_updater = self.create_vcd_subset_updater(
-            fm_hessian, weights=stored_weights, prox_input=prox_input,
-            kernel_order=kernel_order)
+            fm_hessian, weights=stored_weights, prox_input=prox_input, **order)
 
         self.logger.info('Starting VCD iterations')
         if verbose >= 2:

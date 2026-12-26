@@ -5,6 +5,7 @@ describes.  The tests compare results in this order with results in the usual or
 CPU, they use the torch projection functions, which a small wrapper lets accept this order.
 """
 
+import functools
 import weakref
 
 import numpy as np
@@ -78,7 +79,8 @@ FUNCTIONS = {
                                    _parallel_kernel_order)}
 
 
-def _small_model(shape=(9, 7, 8), devices=('cpu',), geometry='cone'):
+def _small_model(shape=(9, 7, 8), devices=('cpu',), geometry='cone',
+                 model_class=mbirtorch.ParallelBeamModel):
     """This function returns a small model whose recons use 1, 4, and 8 subsets."""
     angles = np.linspace(0, 2 * np.pi, shape[0], endpoint=False)
     if geometry == 'cone':
@@ -89,7 +91,7 @@ def _small_model(shape=(9, 7, 8), devices=('cpu',), geometry='cone'):
         model = mbirtorch.MultiAxisParallelModel(shape, np.stack([angles, elevations], axis=1),
                                                  compile_mode='off')
     else:
-        model = mbirtorch.ParallelBeamModel(shape, angles, compile_mode='off')
+        model = model_class(shape, angles, compile_mode='off')
     if devices[0] == 'cpu':
         model._view_batch_bodies = lambda: FUNCTIONS[geometry]
     # On several devices, a projection then needs several batches of pixels or bands of slices.
@@ -370,16 +372,18 @@ def test_positivity_frees_the_first_projection_of_an_update(devices, monkeypatch
     # With the positivity constraint, VCD projects each update twice.
     model = _small_model(devices=devices)
     model.set_params(no_warning=True, positivity_flag=True)
-    project, projections, alive = model.sparse_forward_project, [], []
+    project, updater = model.sparse_forward_project, model.create_vcd_subset_updater
+    projections, alive = [], []
 
+    @functools.wraps(project)
     def recording_projection(*args, **kwargs):
+        assert kwargs['kernel_order'] is not None
         alive.append(sum(reference() is not None for reference in projections))
         sinogram = project(*args, **kwargs)
         projections.extend(weakref.ref(tensor) for tensor in _tensors(sinogram))
         return sinogram
 
-    updater = model.create_vcd_subset_updater
-
+    @functools.wraps(updater)
     def recording_updater(*args, **kwargs):
         monkeypatch.setattr(model, 'sparse_forward_project', recording_projection)
         return updater(*args, **kwargs)
@@ -390,8 +394,8 @@ def test_positivity_frees_the_first_projection_of_an_update(devices, monkeypatch
     assert not any(alive)
 
 
-def test_projections_of_a_subclass_need_no_kernel_order():
-    # This class replaces the projections by methods with the arguments of mbirtorch 0.2.1.
+def test_vcd_keeps_the_usual_order_for_a_subclass_without_kernel_order(copied_sinograms):
+    # This class replaces three methods by methods with the arguments of mbirtorch 0.2.1.
     class Model(mbirtorch.ParallelBeamModel):
         def sparse_forward_project(self, voxel_values, pixel_indices):
             return super().sparse_forward_project(voxel_values, pixel_indices)
@@ -399,11 +403,20 @@ def test_projections_of_a_subclass_need_no_kernel_order():
         def sparse_back_project(self, sinogram, pixel_indices, coeff_power=1):
             return super().sparse_back_project(sinogram, pixel_indices, coeff_power)
 
-    model = Model((9, 7, 8), np.linspace(0, np.pi, 9, endpoint=False), compile_mode='off')
-    model.configure_devices(devices=['cpu'])
-    model.set_params(no_warning=True, verbose=0)
-    recon, _ = model.recon(np.ones((9, 7, 8), dtype=np.float32), max_iterations=2, **OPTIONS)
-    assert np.isfinite(model.forward_project(recon)).all()
+        def create_vcd_subset_updater(self, fm_hessian, weights, prox_input=None):
+            return super().create_vcd_subset_updater(fm_hessian, weights, prox_input)
+
+    _, sinogram, weights = _phantom_sinogram_and_weights((9, 7, 8), 'parallel')
+    recons = []
+    for model_class in (mbirtorch.ParallelBeamModel, Model):
+        model = _small_model(geometry='parallel', model_class=model_class)
+        assert model.projector_functions.kernel_order() is not None
+        recon, _ = model.recon(sinogram, weights=weights, max_iterations=3,
+                               rng=np.random.default_rng(5), **OPTIONS)
+        recons.append(recon)
+        # Only the first model copies the weights into the order of the kernels.
+        assert len(copied_sinograms) == 1
+    assert _rel_max(recons[1], recons[0]) <= 1e-5
 
 
 # ── the memory of the order of the kernels ───────────────────────────────────
