@@ -115,7 +115,8 @@ def test_cone_back_kernel_parity(geometry, coeff_power, tol):
 @requires_cuda
 @pytest.mark.parametrize("direction,case", [("back", 5), ("back", 16),
                                             ("forward", ((6, 12, 12), 12)),
-                                            ("forward", ((6, 32, 20), 32))])
+                                            ("forward", ((6, 32, 20), 32)),
+                                            ("forward", ((6, 136, 20), 136))])
 def test_cone_kernel_pads_the_width_argument_to_a_multiple_of_16(direction,
                                                                  case):
     """Each wrapper launches its width argument rounded up to a multiple of 16.
@@ -136,7 +137,8 @@ def test_cone_kernel_pads_the_width_argument_to_a_multiple_of_16(direction,
     volume, which is the case the kernel's address clamps exist for.
 
     Forward: the 12-row detector is rounded up to 16 and the 32-row one is
-    not, so both paths are exercised.
+    not, so both paths are exercised.  The 136-row detector is rounded up to 144,
+    and each program of the kernel computes these rows in two blocks.
     """
     if direction == "back":
         band_slices = case
@@ -228,6 +230,44 @@ def test_cone_back_kernel_pixel_padding(num_pixels):
 
 
 @requires_cuda
+@pytest.mark.parametrize("coeff_power,tol", [(1, 1e-5), (2, 1e-4)])
+def test_cone_back_kernel_outside_detector_rows(coeff_power, tol):
+    # The volume extends past the detector rows at both ends.  The kernel reads the zeros in
+    # its sinogram copy there, so the first and the last slice must be exactly zero.
+    model = _cone_model()
+    num_rows, num_cols, num_slices = model.get_params('recon_shape')
+    model.set_params(no_warning=True,
+                     recon_shape=(num_rows, num_cols, 4 * num_slices))
+    sinogram, pixel_indices, view_params, args = _body_inputs(model)
+    reference = _cone_back_view_batch(sinogram, pixel_indices, view_params,
+                                      coeff_power=coeff_power, **args)
+    kernel_out = _cone_back_view_batch_triton(sinogram, pixel_indices,
+                                              view_params,
+                                              coeff_power=coeff_power, **args)
+    assert not bool(reference[:, [0, -1]].any())
+    assert not bool(kernel_out[:, [0, -1]].any())
+    assert _rel_max(kernel_out, reference) <= tol
+
+
+@requires_cuda
+@pytest.mark.parametrize("coeff_power,tol", [(1, 1e-5), (2, 1e-4)])
+def test_cone_back_kernel_outside_detector_channels(coeff_power, tol):
+    # The volume is twice as wide as the detector.  Many pixels therefore project to channels
+    # that do not exist, on both sides of the detector.
+    model = _cone_model()
+    num_rows, num_cols, num_slices = model.get_params('recon_shape')
+    model.set_params(no_warning=True,
+                     recon_shape=(2 * num_rows, 2 * num_cols, num_slices))
+    sinogram, pixel_indices, view_params, args = _body_inputs(model)
+    reference = _cone_back_view_batch(sinogram, pixel_indices, view_params,
+                                      coeff_power=coeff_power, **args)
+    kernel_out = _cone_back_view_batch_triton(sinogram, pixel_indices,
+                                              view_params,
+                                              coeff_power=coeff_power, **args)
+    assert _rel_max(kernel_out, reference) <= tol
+
+
+@requires_cuda
 @pytest.mark.parametrize("geometry", ["flat", "curved", "helical"])
 def test_cone_forward_kernel_parity(geometry):
     # As for the back kernel: curved detectors and helical z shifts reach the
@@ -275,6 +315,24 @@ def test_cone_forward_kernel_pixel_padding(num_pixels):
     rest_out = _cone_forward_view_batch_triton(values[num_pixels:], rest,
                                                view_params, **args)
     assert _rel_max(kernel_out + rest_out, full) <= 1e-5
+
+
+@requires_cuda
+@pytest.mark.parametrize("slice_start,num_slices", [(5, 1), (4, 3)])
+def test_cone_forward_kernel_slice_range(slice_start, num_slices):
+    # The detector rows extend past the slice range at both ends.  The kernel reads no voxel
+    # outside the range, so the first and the last row must be exactly zero.
+    model = _cone_model()
+    _, pixel_indices, view_params, args = _body_inputs(model)
+    values = _voxel_values(model, pixel_indices, num_cols=num_slices)
+    reference = _cone_forward_view_batch(values, pixel_indices, view_params,
+                                         slice_start=slice_start, **args)
+    kernel_out = _cone_forward_view_batch_triton(values, pixel_indices,
+                                                 view_params,
+                                                 slice_start=slice_start, **args)
+    assert not bool(reference[:, [0, -1]].any())
+    assert not bool(kernel_out[:, [0, -1]].any())
+    assert _rel_max(kernel_out, reference) <= 1e-5
 
 
 @requires_cuda

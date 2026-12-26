@@ -79,6 +79,7 @@ from mbirtorch.triton_multiaxis import (MULTIAXIS_BACK_BLOCK_P,
                                         MULTIAXIS_FWD_MAX_SLICE_RADIUS,
                                         _multiaxis_back_view_batch_triton,
                                         _multiaxis_forward_view_batch_triton,
+                                        _multiaxis_kernel_order,
                                         _multiaxis_slice_tap_radius)
 
 requires_cuda = pytest.mark.skipif(
@@ -109,7 +110,9 @@ def _ma_model(shape=(6, 12, 12), elevation="sweep", row_aspect=1.0,
     part of the variant sweep; only the forward coverage tests set it."""
     num_views = shape[0]
     azimuth = np.linspace(0, np.pi, num_views, endpoint=False)
-    if elevation == "zero":
+    if isinstance(elevation, float):
+        tilt = np.full(num_views, elevation)
+    elif elevation == "zero":
         tilt = np.zeros(num_views)
     elif elevation == "tilt":
         tilt = np.full(num_views, 0.7)
@@ -299,13 +302,57 @@ def test_multiaxis_back_kernel_pixel_padding(num_pixels):
     assert bool(torch.equal(kernel_out, full[:num_pixels]))
 
 
-# The shape the forward COVERAGE tests use.  A thin voxel slice pitch against
+@requires_cuda
+@pytest.mark.parametrize("coeff_power,tol", [(1, 1e-5), (2, 1e-4)])
+def test_multiaxis_back_kernel_outside_detector_rows(coeff_power, tol):
+    # The volume extends past the detector rows at both ends.  The kernel reads the zeros in
+    # its sinogram copy there, so the first and the last slice must be exactly zero.
+    model = _ma_model()
+    num_rows, num_cols, num_slices = model.get_params('recon_shape')
+    model.set_params(no_warning=True,
+                     recon_shape=(num_rows, num_cols, 4 * num_slices))
+    sinogram, pixel_indices, view_params, args = _body_inputs(model)
+    reference = _multiaxis_back_view_batch(sinogram, pixel_indices, view_params,
+                                           coeff_power=coeff_power, **args)
+    kernel_out = _multiaxis_back_view_batch_triton(sinogram, pixel_indices,
+                                                   view_params,
+                                                   coeff_power=coeff_power,
+                                                   **args)
+    assert not bool(reference[:, [0, -1]].any())
+    assert not bool(kernel_out[:, [0, -1]].any())
+    assert _rel_max(kernel_out, reference) <= tol
+
+
+@requires_cuda
+@pytest.mark.parametrize("coeff_power,tol", [(1, 1e-5), (2, 1e-4)])
+def test_multiaxis_back_kernel_outside_detector_channels(coeff_power, tol):
+    # The volume is twice as wide as the detector.  Many pixels therefore project to channels
+    # that do not exist, on both sides of the detector.
+    model = _ma_model()
+    num_rows, num_cols, num_slices = model.get_params('recon_shape')
+    model.set_params(no_warning=True,
+                     recon_shape=(2 * num_rows, 2 * num_cols, num_slices))
+    sinogram, pixel_indices, view_params, args = _body_inputs(model)
+    reference = _multiaxis_back_view_batch(sinogram, pixel_indices, view_params,
+                                           coeff_power=coeff_power, **args)
+    kernel_out = _multiaxis_back_view_batch_triton(sinogram, pixel_indices,
+                                                   view_params,
+                                                   coeff_power=coeff_power,
+                                                   **args)
+    assert _rel_max(kernel_out, reference) <= tol
+
+
+# The shapes the forward COVERAGE tests use.  A thin voxel slice pitch against
 # the detector row pitch lowers the slice-to-row slope without touching the
 # vertical footprint, which is exactly what makes more slices reach one row
-# than det_row_radius counts.  It is deliberately not one of the VARIANTS: those
-# sweep the contract for the parity gates, and every one of them happens to
-# need a single slice tap on each side.
-THIN_SLICE_SHAPE = dict(elevation="tilt", slice_aspect=0.5)
+# than det_row_radius counts.  They are deliberately not among the VARIANTS:
+# those sweep the contract for the parity gates, and every one of them happens
+# to need a single slice tap on each side.
+COVERAGE_SHAPES = {
+    "thin_slice": dict(elevation="tilt", slice_aspect=0.5),
+    # At this elevation, a slice at the edge of the radius has a weight of exactly zero, so
+    # rounding errors decide whether the radius is 1 or 2.
+    "edge": dict(elevation=float(np.arcsin(0.8)))}
 
 
 def _vertical_terms(model):
@@ -337,7 +384,7 @@ def _slice_reach(model):
     this model, counted rather than derived.
 
     Returns the largest |k - round(k_center)| over every (pixel, detector row,
-    slice) triple whose vertical trapezoid weight is nonzero -- the exact
+    slice) triple whose vertical trapezoid weight is larger than a rounding error -- the exact
     quantity :func:`mbirtorch.triton_multiaxis._multiaxis_slice_tap_radius` has
     to bound.  Brute force over the whole geometry, so it is an independent
     ruler for that bound and not a second copy of it.
@@ -352,7 +399,7 @@ def _slice_reach(model):
     for v in range(m0.shape[0]):
         rise, width = float(slope[v, 0]), float(w_p_r[v, 0])
         m_p = m0[v][:, None] + rise * k[None, :]                      # (P, S)
-        live = (m_p[:, :, None] - m[None, None, :]).abs() < (width + 1.0) / 2.0
+        live = (m_p[:, :, None] - m[None, None, :]).abs() < (width + 1.0) / 2.0 - 1e-5
         k_center = torch.floor((m[None, :] - m0[v][:, None]) / rise + 0.5)
         dist = (k[None, :, None] - k_center[:, None, :]).abs()      # (P, S, R)
         if bool(live.any()):
@@ -362,7 +409,7 @@ def _slice_reach(model):
     return reach, slope, w_p_r, args
 
 
-@pytest.mark.parametrize("variant", ["strong_tilt", "thin_slice"])
+@pytest.mark.parametrize("variant", ["strong_tilt", "thin_slice", "edge"])
 def test_multiaxis_forward_slice_tap_radius_covers_every_contributing_slice(
         variant):
     """The forward kernel's one hard requirement, checked on any machine.
@@ -374,9 +421,7 @@ def test_multiaxis_forward_slice_tap_radius_covers_every_contributing_slice(
     test can only make indirectly (a dropped slice at the edge of a trapezoid
     carries a small weight and can hide under a relative tolerance).
     """
-    kwargs = (THIN_SLICE_SHAPE if variant == "thin_slice"
-              else VARIANTS[variant])
-    model = _ma_model(device='cpu', **kwargs)
+    model = _ma_model(device='cpu', **{**VARIANTS, **COVERAGE_SHAPES}[variant])
     reach, slope, w_p_r, args = _slice_reach(model)
     radius = _multiaxis_slice_tap_radius(w_p_r, slope)
     print(f"multiaxis forward slice-tap coverage ({variant}): "
@@ -388,21 +433,19 @@ def test_multiaxis_forward_slice_tap_radius_covers_every_contributing_slice(
     # rather than delegating, and the window it enumerates stays smaller than
     # the volume, so the gather never walks more slices than a scatter would
     # have touched.  A bound that inflated would show up here rather than only
-    # in a sweep.  Neither is a tightness gate -- the bound carries a
-    # deliberate margin, and zero_elevation is the case where that margin is
-    # widest, because its boundary taps carry weight exactly zero.
+    # in a sweep.
     assert radius <= MULTIAXIS_FWD_MAX_SLICE_RADIUS
     assert 2 * radius + 1 <= int(args['num_slices'])
 
 
 @requires_cuda
-@pytest.mark.parametrize("variant", list(VARIANTS))
+@pytest.mark.parametrize("variant", [*VARIANTS, "thin_slice", "edge"])
 def test_multiaxis_forward_kernel_parity(variant):
     # As for the back kernel: the geometry reaches the forward kernel only
-    # through the two eager builders it shares with the torch body, so all five
+    # through the two eager builders it shares with the torch body, so all
     # variants exercise the same kernel with different contract values.  The
     # forward body takes no coeff_power.
-    model = _ma_model(**VARIANTS[variant])
+    model = _ma_model(**{**VARIANTS, **COVERAGE_SHAPES}[variant])
     _, pixel_indices, view_params, args = _body_inputs(model)
     values = _voxel_values(model, pixel_indices)
     reference = _multiaxis_forward_view_batch(values, pixel_indices,
@@ -415,6 +458,52 @@ def test_multiaxis_forward_kernel_parity(variant):
     print(f"multiaxis forward triton parity ({variant}, "
           f"det_channel_radius={args['det_channel_radius']}): rel_max = {rel:.2e}")
     assert rel <= 1e-5
+
+
+@requires_cuda
+@pytest.mark.parametrize("slice_start,num_cols", [(5, 1), (4, 3), (11, 4)])
+def test_multiaxis_forward_kernel_slice_range(slice_start, num_cols):
+    # No slice of the range reaches the first detector row.  The kernel reads no voxel outside
+    # the range, so this row must be exactly zero.  The volume has 13 slices, so the last two
+    # columns of the third case are padding.
+    model = _ma_model()
+    _, pixel_indices, view_params, args = _body_inputs(model)
+    assert args['num_slices'] == 13
+    values = _voxel_values(model, pixel_indices, num_cols=num_cols)
+    reference = _multiaxis_forward_view_batch(values, pixel_indices, view_params,
+                                              slice_start=slice_start, **args)
+    kernel_out = _multiaxis_forward_view_batch_triton(values, pixel_indices,
+                                                      view_params,
+                                                      slice_start=slice_start,
+                                                      **args)
+    assert not bool(reference[:, 0].any())
+    assert not bool(kernel_out[:, 0].any())
+    assert _rel_max(kernel_out, reference) <= 1e-5
+
+
+@requires_cuda
+def test_multiaxis_forward_torch_function_adds_into_a_stored_sinogram():
+    # At this elevation, too many slices contribute to one detector row, so the wrapper calls
+    # the torch function.  The result must still go into the stored sinogram.
+    model = _ma_model()
+    _, pixel_indices, view_params, args = _body_inputs(model)
+    view_params[:, 1] = 1.55
+    _, slope, w_p_r, _, _ = _multiaxis_vertical_terms(
+        torch.zeros((6, 1), device=view_params.device), view_params[:, 0], view_params[:, 1],
+        *[args[name] for name in ('num_slices', 'delta_voxel', 'delta_voxel_row',
+                                  'delta_voxel_slice', 'delta_det_row', 'det_row_offset',
+                                  'recon_slice_offset', 'num_rows_r')])
+    assert _multiaxis_slice_tap_radius(w_p_r, slope) > MULTIAXIS_FWD_MAX_SLICE_RADIUS
+    values = _voxel_values(model, pixel_indices)
+    expected = _multiaxis_forward_view_batch(values, pixel_indices, view_params, **args)
+    kernel_order = _multiaxis_kernel_order(12, 12, args['det_row_radius'])
+    stored = kernel_order.zeros(6, values.device)
+    for _ in range(2):
+        _multiaxis_forward_view_batch_triton(values, pixel_indices, view_params,
+                                             accumulate_into=stored, kernel_order=kernel_order,
+                                             **args)
+    assert _rel_max(kernel_order.usual_view(stored), 2 * expected) <= 1e-5
+    assert not any(rows.any() for rows in kernel_order.rows_of_zeros(stored))
 
 
 @requires_cuda

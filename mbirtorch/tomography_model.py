@@ -10,6 +10,7 @@ must not be changed.
 import concurrent.futures
 import contextlib
 import datetime
+import inspect
 import io
 import math
 import os
@@ -172,7 +173,8 @@ class TomographyModel(ParameterHandler):
         self._size_limit_fallback = None
         self._size_limit_held = None
         # The memory check runs when mbirtorch chooses the devices.  A later change to this value
-        # has no effect until the shapes change.
+        # has no effect until the shapes change.  _vcd_kernel_order checks the memory in every
+        # case.
         self.skip_memory_check = False
         self.memory_check_margin = 0.15
         # Only the tests read these two values.
@@ -614,28 +616,35 @@ class TomographyModel(ParameterHandler):
         return to_output_form(recon), recon_dict
 
     # ── projection wrappers ───────────────────────────────────────────────────
-    def sparse_forward_project(self, voxel_values, pixel_indices):
+    def sparse_forward_project(self, voxel_values, pixel_indices, kernel_order=None):
         """This method forward projects the voxel values at ``pixel_indices`` to a full
         sinogram.  The voxel values at one pixel index form a cylinder of voxels through all
         slices.  If the input is a tensor, the output is a tensor.  If the input is ``Shards``,
         or if the model uses several devices, the output is a sinogram split by view across the
-        devices."""
+        devices.
+
+        If ``kernel_order`` is given, the output is stored in this order.  Code inside mbirtorch
+        gets it from :meth:`Projectors.kernel_order`."""
         voxel_values = self._shard_recon(voxel_values)
         if isinstance(voxel_values, _sharding.Shards):
-            return self._sparse_forward_project_sharded(voxel_values, pixel_indices)
+            return self._sparse_forward_project_sharded(voxel_values, pixel_indices,
+                                                        kernel_order=kernel_order)
         return self.projector_functions._sparse_forward_project_single_device(
-            voxel_values, pixel_indices)
+            voxel_values, pixel_indices, kernel_order=kernel_order)
 
-    def sparse_back_project(self, sinogram, pixel_indices, coeff_power=1):
+    def sparse_back_project(self, sinogram, pixel_indices, coeff_power=1, kernel_order=None):
         """This method back projects a sinogram to the voxel cylinders at ``pixel_indices``.
         If the input is a tensor, the output is a tensor.  If the input is ``Shards``, or if the
-        model uses several devices, the output is split by slice across the devices."""
+        model uses several devices, the output is split by slice across the devices.
+
+        If ``kernel_order`` is given, the sinogram must be stored in this order."""
         sinogram = self._shard_sinogram(sinogram)
         if isinstance(sinogram, _sharding.Shards):
             return self._sparse_back_project_sharded(sinogram, pixel_indices,
-                                                     coeff_power=coeff_power)
+                                                     coeff_power=coeff_power,
+                                                     kernel_order=kernel_order)
         return self.projector_functions._sparse_back_project_single_device(
-            sinogram, pixel_indices, coeff_power=coeff_power)
+            sinogram, pixel_indices, coeff_power=coeff_power, kernel_order=kernel_order)
 
     def _band_pool(self, n):
         """This method returns the thread pool for a sharded projection."""
@@ -693,18 +702,20 @@ class TomographyModel(ParameterHandler):
                        for d in sp.devices]
         return sp, rp, view_spans, band_ranges, idx_per_dev
 
-    def _sparse_forward_project_sharded(self, voxel_shards, pixel_indices):
+    def _sparse_forward_project_sharded(self, voxel_shards, pixel_indices,
+                                        kernel_order=None):
         """This method runs the forward projection on voxel values that are split across
         devices."""
         if voxel_shards.placement.is_trivial:
             return _sharding.Shards(
                 [self.projector_functions._sparse_forward_project_single_device(
-                    voxel_shards.tensors[0], pixel_indices)],
+                    voxel_shards.tensors[0], pixel_indices, kernel_order=kernel_order)],
                 self.sino_placement)
-        return self._sparse_forward_project_cylinders(voxel_shards,
-                                                      pixel_indices)
+        return self._sparse_forward_project_cylinders(voxel_shards, pixel_indices,
+                                                      kernel_order=kernel_order)
 
-    def _sparse_forward_project_cylinders(self, voxel_shards, pixel_indices):
+    def _sparse_forward_project_cylinders(self, voxel_shards, pixel_indices,
+                                          kernel_order=None):
         """This method runs the multi-device forward projection.  The voxel cylinders are
         transferred between devices in batches of pixels.  Each device that holds views
         collects each batch of full-height cylinders from the devices that hold slices.  The
@@ -721,11 +732,17 @@ class TomographyModel(ParameterHandler):
         batch_bounds = [(p0, min(p0 + pixel_batch, num_pixels))
                         for p0 in range(0, num_pixels, pixel_batch)]
 
+        def zero_views(count, dev):
+            """This function returns a sinogram block of zeros with ``count`` views."""
+            if kernel_order is not None:
+                return kernel_order.zeros(count, dev)
+            return torch.zeros((count, num_rows, num_channels),
+                               dtype=voxel_shards.dtype, device=dev)
+
         def worker(i, dev):
             v0, v1 = view_spans[i]
             if v1 <= v0:
-                return torch.zeros((0, num_rows, num_channels),
-                                   dtype=voxel_shards.dtype, device=dev)
+                return zero_views(0, dev)
             local_idx = idx_per[i]
             owned = None
 
@@ -746,16 +763,15 @@ class TomographyModel(ParameterHandler):
                 if owned is None:
                     owned = pf.sparse_forward_project_view_range(
                         full_cyl, local_idx[p0:p1], (v0, v1), slice_start=0,
-                        dev_index=i)
+                        dev_index=i, kernel_order=kernel_order)
                 else:
                     pf.sparse_forward_project_view_range(
                         full_cyl, local_idx[p0:p1], (v0, v1), slice_start=0,
-                        dev_index=i, accumulate_into=owned)
+                        dev_index=i, accumulate_into=owned, kernel_order=kernel_order)
                 full_cyl = None
             if owned is None:
                 # If there are no pixels, the output block for the views of this device is zero.
-                owned = torch.zeros((v1 - v0, num_rows, num_channels),
-                                    dtype=voxel_shards.dtype, device=dev)
+                owned = zero_views(v1 - v0, dev)
             return owned
 
         # The thread that uses a transfer to a device also starts that transfer.
@@ -773,7 +789,7 @@ class TomographyModel(ParameterHandler):
         return _sharding.Shards(tensors, sp)
 
     def _sparse_back_project_sharded(self, sino_shards, pixel_indices,
-                                     coeff_power=1):
+                                     coeff_power=1, kernel_order=None):
         """This method runs the multi-device back projection.  The method processes the slices
         in groups.  For each group of slices, every device that holds views back projects its
         views onto the group.  The method then sums the partial results onto the device that
@@ -782,7 +798,7 @@ class TomographyModel(ParameterHandler):
             return _sharding.Shards(
                 [self.projector_functions._sparse_back_project_single_device(
                     sino_shards.tensors[0], pixel_indices,
-                    coeff_power=coeff_power)],
+                    coeff_power=coeff_power, kernel_order=kernel_order)],
                 self.recon_placement)
         sp, rp, view_spans, band_ranges, idx_per = self._banded_setup(pixel_indices)
         pf = self.projector_functions
@@ -796,8 +812,9 @@ class TomographyModel(ParameterHandler):
                     s1 - s0, sp.n_devices, num_pixels, fixed_band)
                 owner_parts = []
                 for (l0, l1) in self._balanced_slice_bounds(s1 - s0, band_len):
-                    # A device that holds no views is skipped.
-                    if aligned:
+                    # A device that holds no views is skipped.  In the order of the kernels, the
+                    # kernel selects the detector rows itself.
+                    if aligned and kernel_order is None:
                         partials = _sharding.run_per_device(
                             sp.devices,
                             lambda i, d: (
@@ -817,7 +834,8 @@ class TomographyModel(ParameterHandler):
                                     sino_shards.tensors[i],
                                     idx_per[i], view_spans[i],
                                     slice_start=s0 + l0, band_slices=l1 - l0,
-                                    coeff_power=coeff_power, dev_index=i)
+                                    coeff_power=coeff_power, dev_index=i,
+                                    kernel_order=kernel_order)
                                 if view_spans[i][1] > view_spans[i][0]
                                 else None),
                             executor=pool)
@@ -1014,17 +1032,18 @@ class TomographyModel(ParameterHandler):
             self.create_projectors()
 
     # ── memory estimates and the automatic device count ───────────────────────
-    def _estimate_memory(self, devices=None, workload='recon',
+    def _estimate_memory(self, devices=None, workload='recon', kernel_order=None,
                          **call_arrays):
         """This method returns the estimated peak memory of each device for a list of devices.
         If ``devices`` is None, it uses the current devices.  The argument ``workload`` is
-        'recon' or 'direct'."""
+        'recon' or 'direct'.  The argument ``kernel_order`` is the order in which the VCD loop
+        stores its sinograms, or None for the shape (views, rows, channels)."""
 
         devices = list(self.sino_placement.devices if devices is None
                        else devices)
         return _memory_estimate.estimate_peak_device_bytes(
             _memory_estimate.plan_from_model(self, devices, workload=workload,
-                                             **call_arrays))
+                                             kernel_order=kernel_order, **call_arrays))
 
     def _candidate_devices(self, num_devices):
         return [torch.device(f'cuda:{i}') for i in range(num_devices)]
@@ -1200,13 +1219,13 @@ class TomographyModel(ParameterHandler):
                                                        'recon_shape'])
         return len(devices) <= max(int(sinogram_shape[0]), int(recon_shape[2]))
 
-    def _layout_capacity(self, devices, estimate, call_arrays):
+    def _layout_capacity(self, devices, estimate, call_arrays, kernel_order=None):
         """This method returns True if the estimated peak memory in ``estimate`` fits on
         ``devices``.  It also returns the table rows that an error message uses to report the
-        result."""
+        result.  ``kernel_order`` is the order in which the VCD loop stores its sinograms."""
         budgets = [_memory_estimate.device_budget_bytes(d) for d in devices]
         bytes_already_on_devices = _memory_estimate.bytes_already_on_devices(
-            devices, list(call_arrays.values()))
+            devices, self._arrays_that_vcd_reuses(call_arrays, kernel_order))
         return _memory_estimate.layout_fits(
             estimate, budgets, bytes_already_on_devices, margin=self.memory_check_margin)
 
@@ -1359,6 +1378,69 @@ class TomographyModel(ParameterHandler):
         return self._split_to_shards(sinogram, self.sino_placement, num_views,
                                      what='sinogram (view axis)')
 
+    def _vcd_kernel_order(self, **call_arrays):
+        """This method returns the :class:`mbirtorch.projectors.KernelOrder` in which the VCD
+        loop stores its sinograms, or None if the loop stores them with the shape (views, rows,
+        channels).
+
+        In the order of the kernels, no projection copies a sinogram, but the rows of zeros need
+        memory.  The loop uses this order only if the estimated peak memory fits on the devices.
+        The choice of the devices does not depend on the order, so a reconstruction that fits in
+        memory only with the usual shape still runs.  ``call_arrays`` are the arguments of
+        :meth:`_estimate_memory` that describe the reconstruction."""
+        # This check comes first.  projector_functions raises an error if a geometry replaces both
+        # projection methods and does not define _view_batch_bodies.
+        if not self._vcd_accepts_kernel_order():
+            return None
+        kernel_order = self.projector_functions.kernel_order()
+        if kernel_order is None:
+            return None
+        estimate = self._estimate_memory(kernel_order=kernel_order, **call_arrays)
+        fits, _rows = self._layout_capacity(self.sino_placement.devices, estimate, call_arrays,
+                                            kernel_order)
+        return kernel_order if fits else None
+
+    def _vcd_accepts_kernel_order(self):
+        """This method returns False if a subclass replaces a method that VCD calls by a method
+        that accepts only sinograms with the usual shape."""
+        methods = (self._forward_project, self.sparse_forward_project, self.sparse_back_project,
+                   self._initial_error_state, self.create_vcd_subset_updater)
+        # vcd_partition_iterator receives the error sinogram, but no argument tells it the order.
+        # For this reason, VCD uses the order only with the original method.
+        iterator = inspect.unwrap(self.vcd_partition_iterator)
+        return (getattr(iterator, '__func__', iterator) is TomographyModel.vcd_partition_iterator
+                and all('kernel_order' in inspect.signature(method).parameters
+                        for method in methods))
+
+    @staticmethod
+    def _sinogram_for_vcd(sinogram, kernel_order):
+        """This method prepares a sinogram on the devices for the VCD loop.
+
+        The method returns the pair (stored, view).  ``stored`` is the sinogram in the order
+        ``kernel_order``, and only the loop uses it.  ``view`` has the usual shape and shares the
+        memory of ``stored``.  If ``kernel_order`` is None, both are ``sinogram`` itself."""
+        if kernel_order is None:
+            return sinogram, sinogram
+        stored = _sharding.on_each_tensor(kernel_order.stored, sinogram)
+        return stored, _sharding.on_each_tensor(kernel_order.usual_view, stored)
+
+    @staticmethod
+    def _arrays_that_vcd_reuses(call_arrays, kernel_order):
+        """This method returns the arrays of ``call_arrays`` whose memory a reconstruction uses
+        again.  A reconstruction makes copies of the other arrays."""
+        arrays = dict(call_arrays)
+        if kernel_order is not None:
+            for name in ('weights', 'init_error_sinogram'):
+                if any(kernel_order.stored_behind(tensor) is None
+                       for tensor in _memory_estimate._iter_tensors(arrays.get(name))):
+                    del arrays[name]
+            # Only a run that resumes from an error sinogram uses the memory of init_recon.  If
+            # kernel_order is None, the check counts init_recon as reused in every run, because
+            # a stricter check would refuse some reconstructions that fit in memory.
+            if call_arrays.get('init_error_sinogram') is None:
+                arrays.pop('init_recon', None)
+        return list(arrays.values())
+
     # This is True when detector row r maps to reconstruction slice r, as in parallel beam.
     rows_track_slices = False
 
@@ -1393,6 +1475,8 @@ class TomographyModel(ParameterHandler):
         sino = self._shard_sinogram(sinogram)
         if weights is None:
             return sino
+        # The weights keep the usual shape, which needs less memory than the order of the kernels.
+        # Each reconstruction that uses the order of the kernels copies them once.
         return sino, self._shard_sinogram(weights)
 
     def _shard_recon(self, recon):
@@ -1471,11 +1555,19 @@ class TomographyModel(ParameterHandler):
         return recon
 
     def _initial_error_state(self, sinogram, init_recon, weights,
-                             constant_weights, scale_recon_to_sinogram):
+                             constant_weights, scale_recon_to_sinogram, kernel_order=None):
         """This method returns the initial pair (error_sinogram, init_recon).  Both are scaled
-        by the scale factor alpha that best fits the projection to the sinogram."""
+        by the scale factor alpha that best fits the projection to the sinogram.  The method
+        stores the error sinogram in the order ``kernel_order`` and returns a view with the usual
+        shape."""
         self.logger.info('Initializing error sinogram')
-        fwd = self._forward_project(init_recon, output_sharded=True)
+        # The projection becomes the error sinogram, so it is computed in the order of the VCD
+        # loop.  A subclass may replace the projection by a method without the argument
+        # kernel_order.
+        order = {} if kernel_order is None else {'kernel_order': kernel_order}
+        fwd = self._forward_project(init_recon, output_sharded=True, **order)
+        if kernel_order is not None:
+            fwd = _sharding.on_each_tensor(kernel_order.usual_view, fwd)
         if isinstance(fwd, _sharding.Shards):
             def dots_worker(i, d):
                 # The sums run over one block of views at a time, so no full array of products
@@ -1670,10 +1762,11 @@ class TomographyModel(ParameterHandler):
         self._apply_device_policy(workload='forward')
         return self._forward_project(recon, output_sharded=output_sharded)
 
-    def _forward_project(self, recon, output_sharded=False):
+    def _forward_project(self, recon, output_sharded=False, kernel_order=None):
         """This method performs the forward projection of :meth:`forward_project` on the
         current devices.  It does not choose GPUs or check memory.  Code inside mbirtorch calls
-        this method."""
+        this method.  If ``kernel_order`` is given, ``output_sharded`` must be True, and the
+        output is stored in this order."""
         recon_shape = self.get_params('recon_shape')
         recon = self._shard_recon(recon)
         indices = self.full_indices_device()
@@ -1688,7 +1781,9 @@ class TomographyModel(ParameterHandler):
         # The projection reads only voxel_values, which is a copy.  When the input is a host
         # array, this line frees the volume on the devices.
         del recon
-        sinogram = self.sparse_forward_project(voxel_values, indices)
+        # A subclass may replace the projection by a method without the argument kernel_order.
+        order = {} if kernel_order is None else {'kernel_order': kernel_order}
+        sinogram = self.sparse_forward_project(voxel_values, indices, **order)
         return sinogram if output_sharded else self._gather_sinogram(sinogram)
 
     def back_project(self, sinogram, output_sharded=False):
@@ -2229,7 +2324,8 @@ class TomographyModel(ParameterHandler):
         return (scalar(1.0 / sigma_y ** 2.0),
                 (_qggmrf.get_b_from_nbr_wts(qggmrf_nbr_wts), scalar(sigma_x), p, q, T))
 
-    def create_vcd_subset_updater(self, fm_hessian, weights, prox_input=None):
+    def create_vcd_subset_updater(self, fm_hessian, weights, prox_input=None,
+                                  kernel_order=None):
         """
         This method creates the function that updates one subset of pixels in the recon and
         in the error sinogram.
@@ -2240,6 +2336,8 @@ class TomographyModel(ParameterHandler):
             weights (tensor, Shards, or 1): The sinogram weights, or the constant 1.
             prox_input (tensor or Shards, optional): The input of the proximal map, flattened to
                 shape (num_pixels, num_slices).
+            kernel_order (KernelOrder, optional): The order in which the weights and the error
+                sinogram are stored.  If None, they have the shape (views, rows, channels).
 
         Returns:
             (callable) The function vcd_subset_updater(flat_recon, error_sinogram,
@@ -2261,6 +2359,8 @@ class TomographyModel(ParameterHandler):
         weights = None if const_weights else self._as_shards(weights, sino_placement)
         prox_input = (None if prox_input is None
                       else self._as_shards(prox_input, recon_placement))
+        # A subclass may replace the projections by methods without the argument kernel_order.
+        order = {} if kernel_order is None else {'kernel_order': kernel_order}
 
         positivity_flag = self.get_params('positivity_flag')
         fm_constant, qggmrf_params = zip(*[self._loss_constants(dev) for dev in devices])
@@ -2328,7 +2428,8 @@ class TomographyModel(ParameterHandler):
                         executor=self._per_device_pool), sino_placement)
 
             # The back projection gives the gradient, and fm_constant is 1/sigma_y^2.
-            back_projected_error = self.sparse_back_project(weighted_error_sinogram, pixel_indices)
+            back_projected_error = self.sparse_back_project(
+                weighted_error_sinogram, pixel_indices, **order)
             if not const_weights:
                 weighted_error_sinogram = None
 
@@ -2415,7 +2516,8 @@ class TomographyModel(ParameterHandler):
             del prior_terms, direction_results
 
             delta_sinogram = self.sparse_forward_project(
-                _sharding.Shards(delta_recon_per_device, recon_placement), pixel_indices)
+                _sharding.Shards(delta_recon_per_device, recon_placement), pixel_indices,
+                **order)
 
             def lin_quad_worker(i, dev):
                 local_delta_sinogram = delta_sinogram.tensors[i]
@@ -2450,8 +2552,11 @@ class TomographyModel(ParameterHandler):
                                          delta_recon_per_device[i])
                 delta_recon_per_device[:] = _sharding.run_per_device(
                     devices, positivity_worker, executor=self._per_device_pool)
+                # This frees the first projection before the second one is computed.
+                delta_sinogram = None
                 delta_sinogram = self.sparse_forward_project(
-                    _sharding.Shards(delta_recon_per_device, recon_placement), pixel_indices)
+                    _sharding.Shards(delta_recon_per_device, recon_placement), pixel_indices,
+                    **order)
 
             def apply_worker(i, dev):
                 delta_scaled = alpha_per_device[i] * delta_recon_per_device[i]
@@ -2556,7 +2661,7 @@ class TomographyModel(ParameterHandler):
             first_iteration (int, optional): The iteration number offset for restarts.
             init_error_sinogram (array or tensor, optional): A precomputed error sinogram,
                 sinogram - A @ init_recon, to resume from.  This argument requires
-                ``init_recon``.  The method updates both arrays in place.  For this reason, a
+                ``init_recon``.  The method may update both arrays in place.  For this reason, a
                 caller who needs the earlier values must copy the arrays first.
             fm_hessian (array or tensor, optional): A precomputed Hessian diagonal of the forward
                 model, for the same weights and geometry.  If None, the method computes it.
@@ -2586,20 +2691,30 @@ class TomographyModel(ParameterHandler):
                              f'{tuple(sinogram.shape)}.')
 
         # The GPUs must be chosen before the first large allocation.
-        memory_estimate = self._apply_device_policy(
-            partition_sequence=partition_sequence, weights=weights,
-            init_recon=init_recon, fm_hessian=fm_hessian,
-            prox_input=prox_input, init_error_sinogram=init_error_sinogram)
+        call_arrays = dict(partition_sequence=partition_sequence, weights=weights,
+                           init_recon=init_recon, fm_hessian=fm_hessian,
+                           prox_input=prox_input, init_error_sinogram=init_error_sinogram)
+        memory_estimate = self._apply_device_policy(**call_arrays)
+        kernel_order = self._vcd_kernel_order(**call_arrays)
+        # A subclass may replace a method by one without the argument kernel_order.
+        order = {} if kernel_order is None else {'kernel_order': kernel_order}
+        if memory_estimate is not None:
+            # The recorded estimate describes the order in which the loop stores its sinograms.
+            memory_estimate = self._record_memory_estimate(
+                self._estimate_memory(kernel_order=kernel_order, **call_arrays))
         if _memory_estimate.calibration_enabled():
             # The peak memory counters are reset here, once per reconstruction.
             _memory_estimate.calibration_start(self.sino_placement.devices)
         self._log_device_report()
 
+        # The loop uses stored_weights and stored_error, which _sinogram_for_vcd returns.  All
+        # other steps use weights and error_sinogram, which are views with the usual shape.
         constant_weights = weights is None
         if constant_weights:
-            weights = 1
+            stored_weights = weights = 1
         else:
-            weights = self._shard_sinogram(weights)
+            stored_weights, weights = self._sinogram_for_vcd(self._shard_sinogram(weights),
+                                                             kernel_order)
 
         if init_error_sinogram is not None and init_recon is None:
             raise ValueError('init_error_sinogram requires init_recon (the pair must be a '
@@ -2622,16 +2737,17 @@ class TomographyModel(ParameterHandler):
             init_recon = self._shard_recon(init_recon)
 
         if init_error_sinogram is not None:
-            # The loop uses the caller's arrays as its working arrays.
+            # The loop uses the caller's arrays as its working arrays where it can.
             self.logger.info('Resuming from init_error_sinogram')
             error_sinogram = self._shard_sinogram(init_error_sinogram)
         else:
             error_sinogram, init_recon = self._initial_error_state(
                 sinogram, init_recon, weights, constant_weights,
-                scale_recon_to_sinogram)
+                scale_recon_to_sinogram, **order)
 
         sinogram = None
-        error_sinogram = self._shard_sinogram(error_sinogram)
+        stored_error, error_sinogram = self._sinogram_for_vcd(
+            self._shard_sinogram(error_sinogram), kernel_order)
 
         if prox_input is not None:
             if isinstance(prox_input, _sharding.Shards):
@@ -2664,6 +2780,8 @@ class TomographyModel(ParameterHandler):
             fm_hessian = self.compute_hessian_diagonal(weights=hess_weights,
                                                        output_sharded=True,
                                                        indices=hess_indices)
+            # An unweighted run needs its array of ones only for the Hessian diagonal.
+            hess_weights = None
         else:
             self.logger.info('Using precomputed Hessian diagonal')
             fm_hessian = self._shard_recon(fm_hessian)
@@ -2675,9 +2793,10 @@ class TomographyModel(ParameterHandler):
         flat_recon = self._as_shards(flat_recon, self.recon_placement)
         error_sinogram = self._as_shards(error_sinogram,
                                              self.sino_placement)
+        stored_error = self._as_shards(stored_error, self.sino_placement)
 
         vcd_subset_updater = self.create_vcd_subset_updater(
-            fm_hessian, weights=weights, prox_input=prox_input)
+            fm_hessian, weights=stored_weights, prox_input=prox_input, **order)
 
         self.logger.info('Starting VCD iterations')
         if verbose >= 2:
@@ -2708,9 +2827,10 @@ class TomographyModel(ParameterHandler):
                 if prox_input is None and partition_sequence[i] not in pair_lists:
                     pair_lists[partition_sequence[i]] = vcd_utils.gen_neighbor_pair_lists(
                         partition, recon_shape)
-                (flat_recon, error_sinogram, l1_for_partition, alpha,
+                # This call updates stored_error in place, and error_sinogram shows the update.
+                (flat_recon, stored_error, l1_for_partition, alpha,
                  delta_sumsq_partition) = self.vcd_partition_iterator(
-                    vcd_subset_updater, flat_recon, error_sinogram, partition,
+                    vcd_subset_updater, flat_recon, stored_error, partition,
                     rng=rng, pair_lists=pair_lists.get(partition_sequence[i]))
 
                 fm_loss_i, recon_l1, es_rmse = self._iteration_stats(
