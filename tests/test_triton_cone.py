@@ -228,6 +228,26 @@ def test_cone_back_kernel_pixel_padding(num_pixels):
 
 
 @requires_cuda
+@pytest.mark.parametrize("coeff_power,tol", [(1, 1e-5), (2, 1e-4)])
+def test_cone_back_kernel_outside_detector_rows(coeff_power, tol):
+    # The volume extends past the detector rows at both ends.  The kernel reads the zeros in
+    # its sinogram copy there, so the first and the last slice must be exactly zero.
+    model = _cone_model()
+    num_rows, num_cols, num_slices = model.get_params('recon_shape')
+    model.set_params(no_warning=True,
+                     recon_shape=(num_rows, num_cols, 4 * num_slices))
+    sinogram, pixel_indices, view_params, args = _body_inputs(model)
+    reference = _cone_back_view_batch(sinogram, pixel_indices, view_params,
+                                      coeff_power=coeff_power, **args)
+    kernel_out = _cone_back_view_batch_triton(sinogram, pixel_indices,
+                                              view_params,
+                                              coeff_power=coeff_power, **args)
+    assert not bool(reference[:, [0, -1]].any())
+    assert not bool(kernel_out[:, [0, -1]].any())
+    assert _rel_max(kernel_out, reference) <= tol
+
+
+@requires_cuda
 @pytest.mark.parametrize("geometry", ["flat", "curved", "helical"])
 def test_cone_forward_kernel_parity(geometry):
     # As for the back kernel: curved detectors and helical z shifts reach the

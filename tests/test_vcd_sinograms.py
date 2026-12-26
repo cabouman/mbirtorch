@@ -15,6 +15,7 @@ import mbirtorch
 from mbirtorch import _sharding
 from mbirtorch.cone_beam import _cone_back_view_batch, _cone_forward_view_batch
 from mbirtorch.projectors import KernelOrder, Projectors
+from mbirtorch.triton_cone import _cone_kernel_order
 
 DEVICES = [
     pytest.param(['cpu'], id='cpu'),
@@ -39,13 +40,13 @@ def _forward_with_kernel_order(values, pixel_indices, view_params, accumulate_in
 def _back_with_kernel_order(sinogram, pixel_indices, view_params, kernel_order=None, **args):
     """This torch projection function accepts the same orders as the back kernel."""
     if kernel_order is not None:
-        assert not sinogram[:, :, kernel_order.num_rows:].any()
+        assert not any(rows.any() for rows in kernel_order.rows_of_zeros(sinogram))
         sinogram = kernel_order.usual_view(sinogram)
     return _cone_back_view_batch(sinogram, pixel_indices, view_params, **args)
 
 
 for _function in (_forward_with_kernel_order, _back_with_kernel_order):
-    _function._accepts_kernel_order = True
+    _function._kernel_order = _cone_kernel_order
     _function._mbirtorch_no_compile = True
 
 
@@ -74,7 +75,8 @@ def _rel_max(out, ref):
 @pytest.mark.parametrize('devices', DEVICES)
 @pytest.mark.parametrize('num_rows', [7, 16, 136])
 def test_projections_accept_the_order_of_the_kernels(num_rows, devices):
-    # The kernels store 16 rows for a detector with 7 or 16 rows, and 144 rows for 136 rows.
+    # The back kernel needs three rows of zeros on each side of the detector rows.  The kernels
+    # store 16 rows before the first detector row.
     shape = (9, num_rows, 8)
     model = _cone_model(shape, devices)
     kernel_order = model.projector_functions.kernel_order()
@@ -93,8 +95,8 @@ def test_projections_accept_the_order_of_the_kernels(num_rows, devices):
     usual = model._gather_sinogram(model.sparse_forward_project(values, indices))
     stored = model.sparse_forward_project(values, indices, kernel_order=kernel_order)
     for tensor in _tensors(stored):
-        assert tensor.shape[1:] == (8, 16 if num_rows < 17 else 144)
-        assert not tensor[:, :, num_rows:].any()
+        assert tensor.shape[1:] == (8, {7: 32, 16: 48, 136: 160}[num_rows])
+        assert not any(rows.any() for rows in kernel_order.rows_of_zeros(tensor))
     new = model._gather_sinogram(_sharding.on_each_tensor(kernel_order.usual_view, stored))
     assert _rel_max(new, usual) <= 1e-5
 
@@ -107,7 +109,7 @@ def test_view_batches_in_the_order_of_the_kernels_have_equal_size():
     def recording_forward(values, pixel_indices, view_params, **kwargs):
         batch_sizes.append(len(view_params))
         return _forward_with_kernel_order(values, pixel_indices, view_params, **kwargs)
-    recording_forward._accepts_kernel_order = True
+    recording_forward._kernel_order = _cone_kernel_order
     recording_forward._mbirtorch_no_compile = True
     model._view_batch_bodies = lambda: (recording_forward, _back_with_kernel_order)
     model.view_batch_size = 8
@@ -131,8 +133,20 @@ def test_kernel_order_needs_both_kernels():
     assert model.projector_functions.kernel_order() is None
 
 
+@pytest.mark.parametrize('row_margin', [1, 3, 17])
+@pytest.mark.parametrize('num_rows', [1, 13, 16, 30])
+def test_rows_of_zeros_around_the_detector_rows(num_rows, row_margin):
+    # The back kernel reads row_margin rows on each side of the detector rows without a test.
+    kernel_order = KernelOrder(num_rows, num_channels=2, row_margin=row_margin)
+    stored = kernel_order.stored_copy(torch.ones((3, num_rows, 2)))
+    assert stored.sum() == 3 * num_rows * 2
+    assert min(rows.shape[2] for rows in kernel_order.rows_of_zeros(stored)) >= row_margin
+    # The kernels are fastest if these numbers are multiples of 16.
+    assert kernel_order.first_row % 16 == kernel_order.stored_rows % 16 == 0
+
+
 def test_stored_sinogram_behind_a_view():
-    kernel_order = KernelOrder(num_rows=7, num_channels=8)
+    kernel_order = KernelOrder(num_rows=7, num_channels=8, row_margin=3)
     sinogram = torch.rand((9, 7, 8))
     stored = kernel_order.stored_copy(sinogram)
     view = kernel_order.usual_view(stored)
@@ -140,11 +154,14 @@ def test_stored_sinogram_behind_a_view():
     # The method finds the memory behind a view of all views and of a block of views.
     assert kernel_order.stored_behind(view).data_ptr() == stored.data_ptr()
     assert torch.equal(kernel_order.stored_behind(view[2:5]), stored[2:5])
-    # These arrays have another order, another type, or other values in the extra rows.
+    # These arrays have another order or another type.
     assert kernel_order.stored_behind(sinogram) is None
     assert kernel_order.stored_behind(view.double()) is None
-    stored[-1, -1, -1] = 1
-    assert kernel_order.stored_behind(view) is None
+    # The rows of zeros of these arrays hold another value.
+    for row in (0, -1):
+        stored[-1, -1, row] = 1
+        assert kernel_order.stored_behind(view) is None
+        stored[-1, -1, row] = 0
     with pytest.raises(ValueError, match='expects'):
         kernel_order.stored_copy(sinogram[:, :, :1])
 
@@ -282,13 +299,13 @@ def test_vcd_uses_the_memory_of_prepared_weights():
 
 
 def test_memory_estimate_counts_the_stored_rows():
-    # The kernels store 16 rows for a detector with 7 rows.
+    # The kernels store 32 rows for a detector with 7 rows.
     model = _cone_model((9, 7, 8))
     weights = np.ones((9, 7, 8), dtype=np.float32)
     estimate = model._estimate_memory(devices=[torch.device('cpu')], workload='recon',
                                       weights=weights)
     loop_terms = dict(estimate.phases[-1].terms)
-    assert loop_terms['error sinogram'] == loop_terms['weights'] == [9 * 16 * 8 * 4]
+    assert loop_terms['error sinogram'] == loop_terms['weights'] == [9 * 32 * 8 * 4]
 
 
 # ── the array of ones of an unweighted reconstruction ────────────────────────
