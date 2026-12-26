@@ -17,14 +17,18 @@ import torch
 from torch._subclasses.fake_tensor import FakeTensorMode
 
 import mbirtorch
-from mbirtorch import _memory_estimate, _sharding, projectors, tomography_model
+from mbirtorch import (_memory_estimate, _sharding, _utils, projectors, tomography_model,
+                       triton_cone, triton_multiaxis)
 from mbirtorch.cone_beam import _cone_back_view_batch, _cone_forward_view_batch
 from mbirtorch.multiaxis_parallel import (_multiaxis_back_view_batch,
                                           _multiaxis_forward_view_batch)
 from mbirtorch.parallel_beam import _parallel_back_view_batch, _parallel_forward_view_batch
 from mbirtorch.projectors import KernelOrder, Projectors
-from mbirtorch.triton_cone import _cone_kernel_order
-from mbirtorch.triton_multiaxis import _multiaxis_kernel_order
+from mbirtorch.triton_cone import (_cone_back_view_batch_triton, _cone_forward_view_batch_triton,
+                                   _cone_kernel_order)
+from mbirtorch.triton_multiaxis import (_multiaxis_back_view_batch_triton,
+                                        _multiaxis_forward_view_batch_triton,
+                                        _multiaxis_kernel_order)
 from mbirtorch.triton_parallel import _parallel_kernel_order
 
 DEVICES = [
@@ -177,6 +181,49 @@ def test_view_batches_in_the_order_of_the_kernels_have_equal_size():
     assert _rel_max(kernel_order.usual_view(stored).numpy(), usual.numpy()) <= 1e-5
 
 
+# ── the 32-bit indices of the cone and multiaxis kernels ─────────────────────
+@pytest.mark.parametrize('num_rows', [128, 1024])
+@pytest.mark.parametrize('kernel', [
+    _cone_forward_view_batch_triton, _cone_back_view_batch_triton,
+    _multiaxis_forward_view_batch_triton, _multiaxis_back_view_batch_triton])
+def test_memory_limit_of_a_batch_allows_32_bit_indices(kernel, num_rows):
+    # One view of this detector has 2**24 values, so 128 views have 2**31 values.  This test fails
+    # if someone raises VIEW_BATCH_TRANSIENT_BUDGET_BYTES too far.
+    num_channels, radius = 2**24 // num_rows, 1
+    args = {'num_rows_r': num_rows, 'num_channels': num_channels, 'det_row_radius': radius}
+    num_views, _ = _small_model().projector_functions.view_batch_bytes(kernel, 1, num_rows, args)
+    stored_rows = kernel._kernel_order(num_rows, num_channels, radius).stored_rows
+    assert stored_rows <= (1 + MAX_ADDED_ROWS) * num_rows
+    _utils.check_int32_indices(num_views, 1, num_channels * stored_rows)
+
+
+def test_batch_with_too_many_values_for_32_bit_indices():
+    _utils.check_int32_indices(1, num_pixels=2**31 - 1, view_values=2**31 - 1)
+    for num_pixels, view_values in ((2**30, 1), (1, 2**30)):
+        with pytest.raises(ValueError, match='32-bit indices'):
+            _utils.check_int32_indices(2, num_pixels, view_values)
+
+
+@pytest.mark.parametrize('geometry,module,forward,back', [
+    ('cone', triton_cone, _cone_forward_view_batch_triton, _cone_back_view_batch_triton),
+    ('multiaxis', triton_multiaxis, _multiaxis_forward_view_batch_triton,
+     _multiaxis_back_view_batch_triton)])
+def test_kernels_refuse_a_batch_with_too_many_values(geometry, module, forward, back, monkeypatch):
+    # The wrappers raise the error before they launch a kernel, so this test needs no GPU.  It
+    # lowers the limit, because a batch that exceeds the real limit needs 8 GiB.
+    monkeypatch.setattr(module, 'triton', module.triton or object())
+    monkeypatch.setattr(_utils, 'MAX_BATCH_VALUES', 9 * 7 * 8)
+    model = _small_model((9, 7, 8), geometry=geometry)
+    indices, args = model.full_indices_device(), model._view_batch_args()
+    view_params = model.projector_functions.view_params_array
+    values = torch.ones((len(indices), model.get_params('recon_shape')[2]))
+    with pytest.raises(ValueError, match='32-bit indices'):
+        forward(values, indices, view_params, **args)
+    with pytest.raises(ValueError, match='32-bit indices'):
+        back(torch.ones((9, 7, 8)), indices, view_params, **args)
+
+
+# ── the cases in which VCD keeps the usual order ─────────────────────────────
 def test_kernel_order_needs_both_kernels():
     # The torch projection functions accept only the usual order.
     model = _small_model()

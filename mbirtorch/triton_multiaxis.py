@@ -15,7 +15,7 @@ import math
 
 import torch
 
-from ._utils import padded_kernel_width
+from ._utils import check_int32_indices, padded_kernel_width
 from .multiaxis_parallel import (_multiaxis_back_view_batch,
                                  _multiaxis_forward_view_batch,
                                  _multiaxis_horizontal_data,
@@ -135,8 +135,7 @@ def _multiaxis_back_kernel(n_p_ptr, centers_ptr, m0_ptr,
 
     acc = tl.zeros((BLOCK_P, BLOCK_L), dtype=tl.float32)
     for v in range(num_views):
-        # These indices fit in int32, because the memory limit of one batch of views keeps
-        # each array well below 2**31 values.
+        # These indices fit in int32, because the wrapper calls check_int32_indices.
         pix_base = v * num_pixels + p_offs
         n_p = tl.load(n_p_ptr + pix_base, mask=p_mask, other=0.0)
         centers = tl.load(centers_ptr + pix_base, mask=p_mask, other=0)
@@ -270,6 +269,7 @@ def _multiaxis_back_view_batch_triton(sino_batch, pixel_indices,
         sino_t = kernel_order.stored_copy(sino_batch)
     else:
         sino_t = sino_batch
+    check_int32_indices(num_views, num_pixels, num_channels * kernel_order.stored_rows)
     # These three arrays have one entry for each (view, pixel), so they use 12 bytes per pixel per view.
     contract = [t.contiguous() for t in (n_p, centers, m0)]
     # The reshape converts these arrays to one scalar per view.  It fails if any
@@ -396,8 +396,7 @@ def _multiaxis_forward_kernel(n_p_ptr, centers_ptr, m0_ptr,
     p_offs = tl.program_id(0) // VIEW_GROUP * BLOCK_P + tl.arange(0, BLOCK_P)  # (BLOCK_P,)
     p_mask = p_offs < num_pixels
 
-    # These indices fit in int32, because the memory limit of one batch of views keeps
-    # each array well below 2**31 values.
+    # These indices fit in int32, because the wrapper calls check_int32_indices.
     pix_base = v * num_pixels + p_offs
     n_p = tl.load(n_p_ptr + pix_base, mask=p_mask, other=0.0)
     centers = tl.load(centers_ptr + pix_base, mask=p_mask, other=0)
@@ -550,6 +549,7 @@ def _multiaxis_forward_view_batch_triton(values, pixel_indices,
         # This view starts at the first detector row.
         out = accumulate_into[:, :, kernel_order.first_row:]
     out_view_stride, row_stride, _ = out.stride()
+    check_int32_indices(num_views, num_pixels, out_view_stride)
 
     block_p = _tile_size(MULTIAXIS_FWD_BLOCK_P, num_pixels,
                          MULTIAXIS_FWD_MIN_TILE)

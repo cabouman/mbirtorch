@@ -14,7 +14,7 @@ import math
 
 import torch
 
-from ._utils import padded_kernel_width
+from ._utils import check_int32_indices, padded_kernel_width
 from .cone_beam import (_cone_back_view_batch, _cone_horizontal_data,
                         _cone_vertical_affine)
 from .projectors import KernelOrder, compile_serialized
@@ -126,8 +126,7 @@ def _cone_back_kernel(n_p_ptr, centers_ptr, w_p_c_ptr, weight_scale_ptr,
 
     acc = tl.zeros((BLOCK_P, BLOCK_L), dtype=tl.float32)
     for v in range(num_views):
-        # These indices fit in int32, because the memory limit of one batch of views keeps
-        # each array well below 2**31 values.
+        # These indices fit in int32, because the wrapper calls check_int32_indices.
         pix_base = v * num_pixels + p_offs
         n_p = tl.load(n_p_ptr + pix_base, mask=p_mask, other=0.0)
         centers = tl.load(centers_ptr + pix_base, mask=p_mask, other=0)
@@ -300,6 +299,7 @@ def _cone_back_view_batch_triton(sino_batch, pixel_indices, view_params_batch,
         sino_t = kernel_order.stored_copy(sino_batch)
     else:
         sino_t = sino_batch
+    check_int32_indices(num_views, num_pixels, num_channels * kernel_order.stored_rows)
     contract = [t.contiguous() for t in (n_p, centers, w_p_c, weight_scale,
                                          m0, w_p_r, elevation_mag, z_offset)]
     target = (None if accumulate_into is None else _padded_accumulator(
@@ -419,8 +419,7 @@ def _cone_forward_kernel(n_p_ptr, centers_ptr, w_p_c_ptr, weight_scale_ptr,
     p_offs = tl.program_id(0) // VIEW_GROUP * BLOCK_P + tl.arange(0, BLOCK_P)  # (BLOCK_P,)
     p_mask = p_offs < num_pixels
 
-    # These indices fit in int32, because the memory limit of one batch of views keeps
-    # each array well below 2**31 values.
+    # These indices fit in int32, because the wrapper calls check_int32_indices.
     pix_base = v * num_pixels + p_offs
     n_p = tl.load(n_p_ptr + pix_base, mask=p_mask, other=0.0)
     centers = tl.load(centers_ptr + pix_base, mask=p_mask, other=0)
@@ -552,6 +551,7 @@ def _cone_forward_view_batch_triton(values, pixel_indices, view_params_batch,
         # This view starts at the first detector row.
         out = accumulate_into[:, :, kernel_order.first_row:]
     out_view_stride, row_stride, _ = out.stride()
+    check_int32_indices(num_views, num_pixels, out_view_stride)
 
     block_p = _tile_size(CONE_FWD_BLOCK_P, num_pixels, CONE_FWD_MIN_TILE)
     block_r = _tile_size(CONE_FWD_BLOCK_R, launch_rows, CONE_FWD_MIN_TILE)

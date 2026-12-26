@@ -284,7 +284,9 @@ class Projectors:
 
     # The limit on the bytes of the (Vb, P, cols) temporary arrays of a torch projection
     # function in one batch.  The estimate counts one such array per view, although the
-    # functions hold two to five at once.
+    # functions hold two to five at once.  The limit also applies to a batch of a hand-written
+    # kernel.  It must stay below 6.4 GiB, because some of these kernels use 32-bit indices.
+    # They raise an error for a batch that is too large (see check_int32_indices).
     VIEW_BATCH_TRANSIENT_BUDGET_BYTES = 2 * 2**30
     VIEW_BATCH_TRANSIENT_FLOOR_BYTES = 256 * 2**20
     VIEW_BATCH_SINO_MULTIPLE = 8

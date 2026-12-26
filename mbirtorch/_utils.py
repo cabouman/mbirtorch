@@ -31,6 +31,32 @@ def padded_kernel_width(width):
     return width + KERNEL_WIDTH_MULTIPLE - remainder
 
 
+#: The largest number of values in one array of a batch of views.  This limit holds for the Triton
+#: kernels that use 32-bit indices.
+MAX_BATCH_VALUES = 2**31 - 1
+
+
+def check_int32_indices(num_views, num_pixels, view_values):
+    """This function raises an error if a batch of views is too large for 32-bit indices.  A
+    Triton kernel that uses such indices would read and write wrong memory in this case.  Its
+    wrapper therefore calls this function before each launch.
+
+    Args:
+        num_views (int): The number of views in the batch.
+        num_pixels (int): The number of pixels that the kernel projects.
+        view_values (int): The number of values that one view of the sinogram has in memory.
+
+    Raises:
+        ValueError: If one array of the batch has more than ``MAX_BATCH_VALUES`` values.
+    """
+    num_values = int(num_views) * max(int(num_pixels), int(view_values))
+    if num_values > MAX_BATCH_VALUES:
+        raise ValueError(
+            f'A batch of {int(num_views)} views has an array with {num_values} values.  The GPU '
+            f'kernel uses 32-bit indices, so an array can have at most {MAX_BATCH_VALUES} values.  '
+            'Reduce Projectors.VIEW_BATCH_TRANSIENT_BUDGET_BYTES or view_batch_size.')
+
+
 @dataclass
 class Param:
     val: Any
