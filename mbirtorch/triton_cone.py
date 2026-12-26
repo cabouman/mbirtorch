@@ -164,22 +164,21 @@ def _cone_back_kernel(n_p_ptr, centers_ptr, w_p_c_ptr, weight_scale_ptr,
 
             row_vals = tl.zeros((BLOCK_P, BLOCK_L), dtype=tl.float32)
             for tc in _tap_range(0, 2 * DET_CHANNEL_RADIUS + 1):
-                # The weight is zero where the tap is outside the detector.  Then the
-                # index is clamped into range.
                 n_tap = centers + (tc - DET_CHANNEL_RADIUS)
                 w_chan = tl.maximum((w_p_c + 1.0) / 2.0
                                     - _tl_abs(n_p - n_tap.to(tl.float32)), 0.0)
                 w_chan = tl.minimum(w_chan, tl.minimum(w_p_c, 1.0)) * weight_scale
-                w_chan = tl.where((n_tap >= 0) & (n_tap < num_channels),
-                                  w_chan, 0.0)
+                # The load mask skips channels outside the detector and channels with zero
+                # weight.  A negative index is a large number as an unsigned integer, so one
+                # comparison tests both ends of the detector.
+                live = (n_tap.to(tl.uint32) < num_channels) & (w_chan > 0.0)
                 if COEFF_POWER == 2:
                     w_chan = w_chan * w_chan
-                n_chan = tl.minimum(tl.maximum(n_tap, 0), num_channels - 1)
                 # The views have the channel axis before the row axis.  The row axis is
                 # contiguous, so each tile reads nearly consecutive addresses.
-                chan_ptr = sino_view_ptr + n_chan * row_stride
+                chan_ptr = sino_view_ptr + n_tap * row_stride
                 vals = tl.load((chan_ptr[:, None] + center_row) + (FIRST_ROW + tr),
-                               mask=tile_mask, other=0.0)
+                               mask=tile_mask & live[:, None], other=0.0)
                 row_vals = row_vals + w_chan[:, None] * vals
             acc = acc + w_row * row_vals
 
