@@ -73,8 +73,7 @@ from mbirtorch.multiaxis_parallel import (_multiaxis_back_view_batch,
                                           _multiaxis_forward_view_batch,
                                           _multiaxis_horizontal_data,
                                           _multiaxis_vertical_terms)
-from mbirtorch.triton_multiaxis import (MULTIAXIS_BACK_BLOCK_P,
-                                        MULTIAXIS_FWD_BLOCK_P,
+from mbirtorch.triton_multiaxis import (MULTIAXIS_FWD_BLOCK_P,
                                         MULTIAXIS_FWD_BLOCK_R,
                                         MULTIAXIS_FWD_MAX_SLICE_RADIUS,
                                         _multiaxis_back_view_batch_triton,
@@ -280,12 +279,11 @@ def test_multiaxis_kernel_pads_the_width_argument_to_a_multiple_of_16(
 def test_multiaxis_back_kernel_pixel_padding(num_pixels):
     # Poison the padding: a pixel count that is not a multiple of the kernel's
     # pixel tile pads the last block with lanes that must contribute exactly
-    # nothing.  The counts straddle that tile (see MULTIAXIS_BACK_BLOCK_P and
-    # the minimum tile the wrapper shrinks to).  Two independent statements --
-    # parity against the torch body, and the invariant that a pixel's output
-    # does not depend on which lane of which block it landed in (the same
-    # pixels inside a LARGER subset must give the same values).
-    assert MULTIAXIS_BACK_BLOCK_P > 1
+    # nothing.  The function _back_block_sizes gives the size of that tile.
+    # Two independent statements -- parity against the torch body, and the
+    # invariant that a pixel's output does not depend on which lane of which
+    # block it landed in (the same pixels inside a LARGER subset must give the
+    # same values).
     model = _ma_model()
     sinogram, pixel_indices, view_params, args = _body_inputs(model)
     subset = pixel_indices[:num_pixels]
@@ -300,6 +298,18 @@ def test_multiaxis_back_kernel_pixel_padding(num_pixels):
     full = _multiaxis_back_view_batch_triton(sinogram, pixel_indices,
                                              view_params, **args)
     assert bool(torch.equal(kernel_out, full[:num_pixels]))
+
+
+@requires_cuda
+@pytest.mark.parametrize("num_rows", [10, 40, 70, 150, 300, 600])
+def test_multiaxis_back_kernel_number_of_slices(num_rows):
+    # The block sizes of the kernel depend on the number of slices.
+    model = _ma_model(shape=(3, num_rows, 12))
+    sinogram, pixel_indices, view_params, args = _body_inputs(model)
+    reference = _multiaxis_back_view_batch(sinogram, pixel_indices, view_params, **args)
+    kernel_out = _multiaxis_back_view_batch_triton(sinogram, pixel_indices, view_params, **args)
+    # test_multiaxis_kernels_span_several_row_chunks explains this tolerance.
+    assert _rel_max(kernel_out, reference) <= 1e-4
 
 
 @requires_cuda

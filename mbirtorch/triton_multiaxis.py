@@ -24,18 +24,14 @@ from .projectors import compile_serialized
 # The Triton helper functions come from the cone-beam module.  All kernels share
 # _COMPILED_LAUNCH_KEYS, and each key starts with the name of its kernel.
 from .triton_cone import (_COMPILED_LAUNCH_KEYS, _cone_kernel_order, _jit,
-                          _padded_accumulator, _tap_range, _tile_size, _tl_abs,
-                          _tl_floor, tl, triton)
+                          _back_block_sizes, _padded_accumulator, _tap_range,
+                          _tile_size, _tl_abs, _tl_floor, tl, triton)
 
 _F32 = torch.float32
 
 # The tile constants below are the same as in the cone-beam kernels.
-MULTIAXIS_BACK_BLOCK_P = 16
-MULTIAXIS_BACK_BLOCK_L = 64
 MULTIAXIS_BACK_NUM_WARPS = 4
 MULTIAXIS_BACK_NUM_STAGES = 1
-# A tile is never smaller than this size.  Smaller inputs are padded up to it.
-MULTIAXIS_BACK_MIN_TILE = 8
 # The number of views in a batch when the model's view_batch_size is None.
 # The caller can use a smaller batch to fit in memory.
 MULTIAXIS_BACK_VIEW_CHUNK = 128
@@ -103,9 +99,10 @@ def _multiaxis_back_kernel(n_p_ptr, centers_ptr, m0_ptr,
                            DET_CHANNEL_RADIUS: tl.constexpr,
                            DET_ROW_RADIUS: tl.constexpr, FIRST_ROW: tl.constexpr,
                            COEFF_POWER: tl.constexpr, ACCUMULATE: tl.constexpr,
-                           BLOCK_P: tl.constexpr, BLOCK_L: tl.constexpr):
-    """This function is the Triton back projection kernel.  Each program computes one block of
-    pixels and one block of slices of the output.
+                           BLOCK_P: tl.constexpr, GROUPS: tl.constexpr,
+                           GROUP_SLICES: tl.constexpr):
+    """This function is the Triton back projection kernel.  Each program computes ``BLOCK_P``
+    pixels and ``GROUPS`` groups of ``GROUP_SLICES`` adjacent slices of the output.
 
         out[p, l] = sum over views v, row taps tr, channel taps tc of
                     Wrow[v, l, tr] * Wchan[v, p, tc]
@@ -120,20 +117,24 @@ def _multiaxis_back_kernel(n_p_ptr, centers_ptr, m0_ptr,
     row 0 is the row ``FIRST_ROW`` of each channel.  The rows before it and after the last
     detector row hold zeros.  A tap outside the detector rows reads one of these zeros, so the
     kernel does not test the row.
+
+    The threads divide the work as in the back kernel for cone beam.
     """
+    # The tiles have the shape (GROUPS, BLOCK_P, GROUP_SLICES).
     p_offs = tl.program_id(0) * BLOCK_P + tl.arange(0, BLOCK_P)     # (BLOCK_P,)
-    l_offs = tl.program_id(1) * BLOCK_L + tl.arange(0, BLOCK_L)     # (BLOCK_L,)
+    groups = tl.program_id(1) * GROUPS + tl.arange(0, GROUPS)       # (GROUPS,)
+    l_offs = (groups[:, None] * GROUP_SLICES
+              + tl.arange(0, GROUP_SLICES)[None, :])[:, None, :]    # (GROUPS, 1, GROUP_SLICES)
     p_mask = p_offs < num_pixels
-    l_mask = l_offs < band_len
-    tile_mask = p_mask[:, None] & l_mask[None, :]
+    tile_mask = p_mask[None, :, None] & (l_offs < band_len)
 
     # k_global is the slice index in the whole volume for each output column.
     # The map from slice to row uses these whole-volume indices.
-    k_global = slice_start + l_offs                                 # (BLOCK_L,)
+    k_global = slice_start + l_offs
     k = k_global.to(tl.float32)
     valid_k = k_global < num_slices
 
-    acc = tl.zeros((BLOCK_P, BLOCK_L), dtype=tl.float32)
+    acc = tl.zeros((GROUPS, BLOCK_P, GROUP_SLICES), dtype=tl.float32)
     for v in range(num_views):
         # These indices fit in int32, because the wrapper calls check_int32_indices.
         pix_base = v * num_pixels + p_offs
@@ -152,7 +153,7 @@ def _multiaxis_back_kernel(n_p_ptr, centers_ptr, m0_ptr,
 
         # m is the affine map from slice index to detector row.  The weight uses the
         # footprint w_p_r, not the slope.
-        m = m0[:, None] + slope * k[None, :]                 # (BLOCK_P, BLOCK_L)
+        m = m0[None, :, None] + slope * k
         m_center = _tl_floor(m + 0.5)                        # Ties carry zero weight.
         # The center is clamped so that every row tap stays within the rows of its channel.  The
         # clamp comes before the integer conversion, because conversion from float to int is
@@ -173,7 +174,7 @@ def _multiaxis_back_kernel(n_p_ptr, centers_ptr, m0_ptr,
             # has already raised scale_pow to the same power.
             w_row = w_row * scale_pow
 
-            row_vals = tl.zeros((BLOCK_P, BLOCK_L), dtype=tl.float32)
+            row_vals = tl.zeros((GROUPS, BLOCK_P, GROUP_SLICES), dtype=tl.float32)
             for tc in _tap_range(0, 2 * DET_CHANNEL_RADIUS + 1):
                 # A tap outside the detector gets weight zero, and its index is then clamped.
                 n_tap = centers + (tc - DET_CHANNEL_RADIUS)
@@ -187,14 +188,16 @@ def _multiaxis_back_kernel(n_p_ptr, centers_ptr, m0_ptr,
                 n_chan = tl.minimum(tl.maximum(n_tap, 0), num_channels - 1)
                 # The sinogram views are in channel-major order, so the row axis is contiguous.
                 chan_ptr = sino_view_ptr + n_chan * row_stride
-                vals = tl.load((chan_ptr[:, None] + center_row) + (FIRST_ROW + tr),
-                               mask=tile_mask, other=0.0)
-                row_vals = row_vals + w_chan[:, None] * vals
+                # The clamps keep every address inside the sinogram, so this load needs no mask.
+                vals = tl.load((chan_ptr[None, :, None] + center_row) + (FIRST_ROW + tr))
+                row_vals = row_vals + w_chan[None, :, None] * vals
             acc = acc + w_row * row_vals
 
     # Padded slices, with index num_slices or greater, are set to zero.
-    acc = tl.where(valid_k[None, :], acc, 0.0)
-    out_ptrs = out_ptr + p_offs.to(tl.int64)[:, None] * band_len + l_offs[None, :]
+    acc = tl.where(valid_k, acc, 0.0)
+    # This step is always 1.  The back kernel for cone beam explains it.
+    step = (row_stride > 0).to(tl.int32)
+    out_ptrs = out_ptr + p_offs.to(tl.int64)[None, :, None] * band_len + l_offs * step
     if ACCUMULATE:
         # This float32 sum equals torch's add_ of the stored array and this result.
         acc = tl.load(out_ptrs, mask=tile_mask, other=0.0) + acc
@@ -282,10 +285,8 @@ def _multiaxis_back_view_batch_triton(sino_batch, pixel_indices,
     out = target if target is not None else torch.empty(
         (num_pixels, launch_band), dtype=_F32, device=sino_batch.device)
 
-    block_p = _tile_size(MULTIAXIS_BACK_BLOCK_P, num_pixels,
-                         MULTIAXIS_BACK_MIN_TILE)
-    block_l = _tile_size(MULTIAXIS_BACK_BLOCK_L, launch_band,
-                         MULTIAXIS_BACK_MIN_TILE)
+    block_p, groups, group_slices = _back_block_sizes(launch_band, MULTIAXIS_BACK_NUM_WARPS)
+    block_l = groups * group_slices
     grid = (-(-num_pixels // block_p), -(-launch_band // block_l))
     launch_key = ('maback', sino_batch.device.index, int(det_channel_radius),
                   int(det_row_radius), int(coeff_power), target is not None,
@@ -305,7 +306,7 @@ def _multiaxis_back_view_batch_triton(sino_batch, pixel_indices,
             DET_CHANNEL_RADIUS=int(det_channel_radius),
             DET_ROW_RADIUS=int(det_row_radius), FIRST_ROW=kernel_order.first_row,
             COEFF_POWER=int(coeff_power), ACCUMULATE=target is not None,
-            BLOCK_P=block_p, BLOCK_L=block_l,
+            BLOCK_P=block_p, GROUPS=groups, GROUP_SLICES=group_slices,
             num_warps=MULTIAXIS_BACK_NUM_WARPS,
             num_stages=MULTIAXIS_BACK_NUM_STAGES)
     _COMPILED_LAUNCH_KEYS.add(launch_key)

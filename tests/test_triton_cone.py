@@ -32,7 +32,7 @@ import torch
 import mbirtorch
 from mbirtorch._utils import padded_kernel_width
 from mbirtorch.cone_beam import _cone_back_view_batch, _cone_forward_view_batch
-from mbirtorch.triton_cone import (CONE_BACK_BLOCK_P, CONE_FWD_BLOCK_P,
+from mbirtorch.triton_cone import (CONE_FWD_BLOCK_P,
                                    _cone_back_view_batch_triton,
                                    _cone_forward_view_batch_triton)
 
@@ -206,7 +206,7 @@ def test_cone_back_kernel_adjointness():
 
 
 @requires_cuda
-@pytest.mark.parametrize("num_pixels", [1, 3 * CONE_BACK_BLOCK_P + 7])
+@pytest.mark.parametrize("num_pixels", [1, 31])
 def test_cone_back_kernel_pixel_padding(num_pixels):
     # Poison the padding: a pixel count that is not a multiple of the kernel's
     # pixel tile pads the last block with lanes that must contribute exactly
@@ -227,6 +227,17 @@ def test_cone_back_kernel_pixel_padding(num_pixels):
     full = _cone_back_view_batch_triton(sinogram, pixel_indices, view_params,
                                         **args)
     assert _rel_max(kernel_out, full[:num_pixels]) <= 1e-6
+
+
+@requires_cuda
+@pytest.mark.parametrize("num_slices", [10, 40, 70, 150, 300, 600])
+def test_cone_back_kernel_number_of_slices(num_slices):
+    # The block sizes of the kernel depend on the number of slices.
+    model = _cone_model(shape=(3, num_slices, 12))
+    sinogram, pixel_indices, view_params, args = _body_inputs(model)
+    reference = _cone_back_view_batch(sinogram, pixel_indices, view_params, **args)
+    kernel_out = _cone_back_view_batch_triton(sinogram, pixel_indices, view_params, **args)
+    assert _rel_max(kernel_out, reference) <= 1e-5
 
 
 @requires_cuda
