@@ -61,9 +61,17 @@ _tap_range = _tl_builtin('static_range') or range
 
 # This is the architecture of the AMD GPUs MI210, MI250, and MI250X.
 MI200_ARCHITECTURE = 'gfx90a'
-# One program of the back kernels for cone beam and multi-axis parallel beam computes at most this
-# many slices of a pixel.  The number of GPU registers limits it.
+# These three constants are for the back kernels of cone beam and multi-axis parallel beam.
+# The function _back_slice_ranges uses them.
+# One program computes at most this many slices of a pixel.  The number of GPU registers limits it.
 BACK_BLOCK_SLICES = 512
+# The threads that run together compute at least this many adjacent slices.
+BACK_MIN_GROUP_SLICES = 16
+# This fraction of the last program's slices can be beyond the last slice of the volume.
+BACK_EMPTY_FRACTION = 0.25
+
+# One thread of the cone back kernel computes at most this many slices.
+CONE_BACK_MAX_GROUPS = 16
 CONE_BACK_NUM_WARPS = 4
 CONE_BACK_NUM_STAGES = 1
 # The number of views in a batch when the model's view_batch_size is None.  The calling
@@ -89,7 +97,7 @@ def _cone_back_kernel(n_p_ptr, centers_ptr, w_p_c_ptr, weight_scale_ptr,
                       m0_ptr, w_p_r_ptr, elevation_mag_ptr, z_offset_ptr,
                       sino_ptr, out_ptr,
                       num_views, num_pixels, num_channels, row_stride, band_len,
-                      slice_start, sino_view_stride,
+                      slice_start, first_slice, sino_view_stride,
                       delta_voxel_slice, slice_center, inv_sdd, num_rows_f,
                       DET_CHANNEL_RADIUS: tl.constexpr, DET_ROW_RADIUS: tl.constexpr,
                       FIRST_ROW: tl.constexpr,
@@ -106,6 +114,8 @@ def _cone_back_kernel(n_p_ptr, centers_ptr, w_p_c_ptr, weight_scale_ptr,
     output covers a contiguous range of slices.  ``band_len`` is the number of slices in this
     range, padded by the wrapper.  The kernel masks pixel indices at or beyond ``num_pixels``.
     When ``ACCUMULATE`` is True, the kernel adds its result to the values already in ``out``.
+    One launch computes the slices of the output from ``first_slice`` on.  The size of the grid
+    sets their number.
 
     ``sino_ptr`` points to the views with shape (views, channels, ``row_stride``).  Detector
     row 0 is the row ``FIRST_ROW`` of each channel.  The rows before it and after the last
@@ -119,7 +129,7 @@ def _cone_back_kernel(n_p_ptr, centers_ptr, w_p_c_ptr, weight_scale_ptr,
     # The tiles have the shape (GROUPS, BLOCK_P, GROUP_SLICES).
     p_offs = tl.program_id(0) * BLOCK_P + tl.arange(0, BLOCK_P)     # (BLOCK_P,)
     groups = tl.program_id(1) * GROUPS + tl.arange(0, GROUPS)       # (GROUPS,)
-    l_offs = (groups[:, None] * GROUP_SLICES
+    l_offs = (first_slice + groups[:, None] * GROUP_SLICES
               + tl.arange(0, GROUP_SLICES)[None, :])[:, None, :]    # (GROUPS, 1, GROUP_SLICES)
     p_mask = p_offs < num_pixels
     tile_mask = p_mask[None, :, None] & (l_offs < band_len)
@@ -209,17 +219,34 @@ def _tile_size(cap, extent, min_tile):
     return max(int(min_tile), min(int(cap), _next_pow2(extent)))
 
 
-def _back_block_sizes(num_slices, num_warps):
-    """This function returns ``BLOCK_P``, ``GROUPS``, and ``GROUP_SLICES`` of a back kernel.
+def _back_slice_ranges(num_slices, num_warps, max_groups):
+    """This function divides the slices of a back projection into ranges.  A wrapper launches the
+    back kernel once for each range.
 
-    One Triton program computes ``BLOCK_P`` pixels and ``GROUPS`` groups of ``GROUP_SLICES``
-    adjacent slices.  With these sizes, each thread computes ``GROUPS`` slices of one pixel.
-    ``num_slices`` is a multiple of 16.
+    One program computes ``BLOCK_P`` pixels and ``GROUPS`` groups of ``GROUP_SLICES`` adjacent
+    slices.  Large programs are the fastest.  But the last program of a range can also compute
+    slices beyond the last slice, and this work is wasted.  The function therefore uses smaller
+    programs for the last slices.
+
+    ``num_slices`` is a multiple of 16.  ``max_groups`` is the largest number of groups.  The
+    function returns a list with one entry for each range.  The entry has the first slice of the
+    range, the number of programs along the slices, and a dictionary with the three sizes.
     """
     threads_per_warp = triton.runtime.driver.active.get_current_target().warp_size
-    groups = BACK_BLOCK_SLICES // threads_per_warp
-    group_slices = min(BACK_BLOCK_SLICES, _next_pow2(num_slices)) // groups
-    return num_warps * threads_per_warp // group_slices, groups, group_slices
+    max_groups = min(max_groups, BACK_BLOCK_SLICES // threads_per_warp)
+    block_slices = max_groups * threads_per_warp
+    ranges, first_slice = [], 0
+    while first_slice < num_slices:
+        num_programs = int((num_slices - first_slice) / block_slices + BACK_EMPTY_FRACTION)
+        if num_programs > 0:
+            groups = min(max_groups, block_slices // BACK_MIN_GROUP_SLICES)
+            group_slices = block_slices // groups
+            block_p = num_warps * threads_per_warp // group_slices
+            ranges.append((first_slice, num_programs,
+                           dict(BLOCK_P=block_p, GROUPS=groups, GROUP_SLICES=group_slices)))
+            first_slice += num_programs * block_slices
+        block_slices //= 2
+    return ranges
 
 
 def _cone_kernel_order(num_rows, num_channels, det_row_radius):
@@ -328,13 +355,11 @@ def _cone_back_view_batch_triton(sino_batch, pixel_indices, view_params_batch,
     out = target if target is not None else torch.empty(
         (num_pixels, launch_band), dtype=_F32, device=sino_batch.device)
 
-    block_p, groups, group_slices = _back_block_sizes(launch_band, CONE_BACK_NUM_WARPS)
-    block_l = groups * group_slices
-    grid = (-(-num_pixels // block_p), -(-launch_band // block_l))
     inv_sdd = (0.0 if math.isinf(float(source_detector_dist))
                else 1.0 / float(source_detector_dist))
+    # The number of slices, launch_band, also sets the sizes of the programs.
     launch_key = ('back', sino_batch.device.index, int(det_channel_radius),
-                  int(det_row_radius), int(coeff_power), target is not None, block_p, block_l,
+                  int(det_row_radius), int(coeff_power), target is not None,
                   int(num_views), int(num_pixels), int(num_channels),
                   kernel_order.stored_rows, launch_band, int(slice_start))
     first_launch = launch_key not in _COMPILED_LAUNCH_KEYS
@@ -342,19 +367,20 @@ def _cone_back_view_batch_triton(sino_batch, pixel_indices, view_params_batch,
     # A Triton launch runs on the current CUDA device of the thread, which is device 0 in a
     # worker thread.  The device context makes the launch run on the device of the tensors.
     with torch.cuda.device(sino_batch.device), compile_lock:
-        _cone_back_kernel[grid](
-            *contract, sino_t, out,
-            int(num_views), int(num_pixels), int(num_channels),
-            kernel_order.stored_rows, launch_band, int(slice_start),
-            int(num_channels) * kernel_order.stored_rows,
-            float(delta_voxel_slice), (int(num_slices) - 1) / 2.0, inv_sdd,
-            float(num_rows_r),
-            DET_CHANNEL_RADIUS=int(det_channel_radius),
-            DET_ROW_RADIUS=int(det_row_radius), FIRST_ROW=kernel_order.first_row,
-            COEFF_POWER=int(coeff_power),
-            ACCUMULATE=target is not None,
-            BLOCK_P=block_p, GROUPS=groups, GROUP_SLICES=group_slices,
-            num_warps=CONE_BACK_NUM_WARPS, num_stages=CONE_BACK_NUM_STAGES)
+        for first_slice, num_programs, sizes in _back_slice_ranges(
+                launch_band, CONE_BACK_NUM_WARPS, CONE_BACK_MAX_GROUPS):
+            _cone_back_kernel[-(-num_pixels // sizes['BLOCK_P']), num_programs](
+                *contract, sino_t, out,
+                int(num_views), int(num_pixels), int(num_channels),
+                kernel_order.stored_rows, launch_band, int(slice_start), first_slice,
+                int(num_channels) * kernel_order.stored_rows,
+                float(delta_voxel_slice), (int(num_slices) - 1) / 2.0, inv_sdd,
+                float(num_rows_r),
+                DET_CHANNEL_RADIUS=int(det_channel_radius),
+                DET_ROW_RADIUS=int(det_row_radius), FIRST_ROW=kernel_order.first_row,
+                COEFF_POWER=int(coeff_power),
+                ACCUMULATE=target is not None, **sizes,
+                num_warps=CONE_BACK_NUM_WARPS, num_stages=CONE_BACK_NUM_STAGES)
     _COMPILED_LAUNCH_KEYS.add(launch_key)
     if target is not None:
         return accumulate_into

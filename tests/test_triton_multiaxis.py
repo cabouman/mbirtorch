@@ -279,7 +279,7 @@ def test_multiaxis_kernel_pads_the_width_argument_to_a_multiple_of_16(
 def test_multiaxis_back_kernel_pixel_padding(num_pixels):
     # Poison the padding: a pixel count that is not a multiple of the kernel's
     # pixel tile pads the last block with lanes that must contribute exactly
-    # nothing.  The function _back_block_sizes gives the size of that tile.
+    # nothing.  The function _back_slice_ranges gives the size of that tile.
     # Two independent statements -- parity against the torch body, and the
     # invariant that a pixel's output does not depend on which lane of which
     # block it landed in (the same pixels inside a LARGER subset must give the
@@ -303,7 +303,7 @@ def test_multiaxis_back_kernel_pixel_padding(num_pixels):
 @requires_cuda
 @pytest.mark.parametrize("num_rows", [10, 40, 70, 150, 300, 600])
 def test_multiaxis_back_kernel_number_of_slices(num_rows):
-    # The block sizes of the kernel depend on the number of slices.
+    # The sizes of the programs and the number of launches depend on the number of slices.
     model = _ma_model(shape=(3, num_rows, 12))
     sinogram, pixel_indices, view_params, args = _body_inputs(model)
     reference = _multiaxis_back_view_batch(sinogram, pixel_indices, view_params, **args)

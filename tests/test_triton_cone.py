@@ -21,18 +21,21 @@ the mbirjax rounding carve-out for the kernels' sqrt-vs-atan2 cone divisor.
 The forward kernel scatters with float atomics, so its sums are reordered from
 launch to launch and it is not bit-reproducible; 1e-5 covers that too.
 
-Every test here launches a kernel, so every one of them needs CUDA and skips
-without it.
+Every test here except test_back_slice_ranges launches a kernel, so it needs
+CUDA and skips without it.
 """
+
+import types
 
 import numpy as np
 import pytest
 import torch
 
 import mbirtorch
+from mbirtorch import triton_cone
 from mbirtorch._utils import padded_kernel_width
 from mbirtorch.cone_beam import _cone_back_view_batch, _cone_forward_view_batch
-from mbirtorch.triton_cone import (CONE_FWD_BLOCK_P,
+from mbirtorch.triton_cone import (CONE_FWD_BLOCK_P, _back_slice_ranges,
                                    _cone_back_view_batch_triton,
                                    _cone_forward_view_batch_triton)
 
@@ -232,12 +235,35 @@ def test_cone_back_kernel_pixel_padding(num_pixels):
 @requires_cuda
 @pytest.mark.parametrize("num_slices", [10, 40, 70, 150, 300, 600])
 def test_cone_back_kernel_number_of_slices(num_slices):
-    # The block sizes of the kernel depend on the number of slices.
+    # The sizes of the programs and the number of launches depend on the number of slices.
     model = _cone_model(shape=(3, num_slices, 12))
     sinogram, pixel_indices, view_params, args = _body_inputs(model)
     reference = _cone_back_view_batch(sinogram, pixel_indices, view_params, **args)
     kernel_out = _cone_back_view_batch_triton(sinogram, pixel_indices, view_params, **args)
-    assert _rel_max(kernel_out, reference) <= 1e-5
+    # The weight of a tap is computed from a row coordinate, which is as large as the number of
+    # rows.  The kernel and the torch function round this float32 number in different ways.  With
+    # 600 rows, the weights then differ by up to about 4e-5.
+    assert _rel_max(kernel_out, reference) <= 1e-4
+
+
+@pytest.mark.parametrize("threads_per_warp", [32, 64])
+@pytest.mark.parametrize("max_groups", [8, 16])
+def test_back_slice_ranges(threads_per_warp, max_groups, monkeypatch):
+    # The back kernels compute every slice in exactly one launch.  This test needs no GPU, because
+    # it replaces the function that gives the number of threads in a warp.
+    target = types.SimpleNamespace(warp_size=threads_per_warp)
+    driver = types.SimpleNamespace(active=types.SimpleNamespace(get_current_target=lambda: target))
+    monkeypatch.setattr(triton_cone, 'triton',
+                        types.SimpleNamespace(runtime=types.SimpleNamespace(driver=driver)))
+    for num_slices in range(16, 2049, 16):
+        end = 0
+        for first_slice, num_programs, sizes in _back_slice_ranges(num_slices, 4, max_groups):
+            assert first_slice == end
+            program_slices = sizes['GROUPS'] * sizes['GROUP_SLICES']
+            end += num_programs * program_slices
+            # Every thread of the 4 warps has its own pixel or slice.
+            assert sizes['BLOCK_P'] * sizes['GROUP_SLICES'] == 4 * threads_per_warp
+        assert num_slices <= end <= num_slices + program_slices / 4
 
 
 @requires_cuda

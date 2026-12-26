@@ -23,7 +23,7 @@ from .multiaxis_parallel import (_multiaxis_back_view_batch,
 from .projectors import compile_serialized
 # The Triton helper functions come from the cone-beam module.  All kernels share
 # _COMPILED_LAUNCH_KEYS, and each key starts with the name of its kernel.
-from .triton_cone import (_COMPILED_LAUNCH_KEYS, _atomic_add, _back_block_sizes,
+from .triton_cone import (_COMPILED_LAUNCH_KEYS, _atomic_add, _back_slice_ranges,
                           _cone_kernel_order, _forward_tile_size, _jit, _padded_accumulator,
                           _tap_range, _tl_abs, _tl_floor, _use_add_assembly, tl, triton)
 
@@ -31,6 +31,9 @@ _F32 = torch.float32
 
 # The tile constants below are the same as in the cone-beam kernels.
 MULTIAXIS_BACK_NUM_WARPS = 4
+# One thread of the back kernel computes at most this many slices.  With 16 slices, the kernel
+# is slower on an H100 (2026-12-26).
+MULTIAXIS_BACK_MAX_GROUPS = 8
 MULTIAXIS_BACK_NUM_STAGES = 1
 # The number of views in a batch when the model's view_batch_size is None.
 # The caller can use a smaller batch to fit in memory.
@@ -94,7 +97,7 @@ def _multiaxis_back_kernel(n_p_ptr, centers_ptr, m0_ptr,
                            slope_ptr, w_p_r_ptr, l_max_ptr, scale_pow_ptr,
                            sino_ptr, out_ptr,
                            num_views, num_pixels, num_channels, row_stride,
-                           band_len, slice_start, num_slices,
+                           band_len, slice_start, first_slice, num_slices,
                            sino_view_stride, num_rows_f,
                            DET_CHANNEL_RADIUS: tl.constexpr,
                            DET_ROW_RADIUS: tl.constexpr, FIRST_ROW: tl.constexpr,
@@ -112,6 +115,7 @@ def _multiaxis_back_kernel(n_p_ptr, centers_ptr, m0_ptr,
     num_slices.  ``band_len`` is the padded number of slices in the output.  The kernel masks
     pixels with index ``num_pixels`` or greater.  The wrapper returns only the unpadded slices.
     When ``ACCUMULATE`` is True, the kernel adds its result to the values already in ``out``.
+    One launch computes the slices of the output from ``first_slice`` on.
 
     ``sino_ptr`` points to the views with shape (views, channels, ``row_stride``).  Detector
     row 0 is the row ``FIRST_ROW`` of each channel.  The rows before it and after the last
@@ -123,7 +127,7 @@ def _multiaxis_back_kernel(n_p_ptr, centers_ptr, m0_ptr,
     # The tiles have the shape (GROUPS, BLOCK_P, GROUP_SLICES).
     p_offs = tl.program_id(0) * BLOCK_P + tl.arange(0, BLOCK_P)     # (BLOCK_P,)
     groups = tl.program_id(1) * GROUPS + tl.arange(0, GROUPS)       # (GROUPS,)
-    l_offs = (groups[:, None] * GROUP_SLICES
+    l_offs = (first_slice + groups[:, None] * GROUP_SLICES
               + tl.arange(0, GROUP_SLICES)[None, :])[:, None, :]    # (GROUPS, 1, GROUP_SLICES)
     p_mask = p_offs < num_pixels
     tile_mask = p_mask[None, :, None] & (l_offs < band_len)
@@ -285,12 +289,9 @@ def _multiaxis_back_view_batch_triton(sino_batch, pixel_indices,
     out = target if target is not None else torch.empty(
         (num_pixels, launch_band), dtype=_F32, device=sino_batch.device)
 
-    block_p, groups, group_slices = _back_block_sizes(launch_band, MULTIAXIS_BACK_NUM_WARPS)
-    block_l = groups * group_slices
-    grid = (-(-num_pixels // block_p), -(-launch_band // block_l))
+    # The number of slices, launch_band, also sets the sizes of the programs.
     launch_key = ('maback', sino_batch.device.index, int(det_channel_radius),
                   int(det_row_radius), int(coeff_power), target is not None,
-                  block_p, block_l,
                   int(num_views), int(num_pixels), int(num_channels),
                   kernel_order.stored_rows, launch_band, int(slice_start),
                   int(num_slices))
@@ -298,17 +299,19 @@ def _multiaxis_back_view_batch_triton(sino_batch, pixel_indices,
     compile_lock = compile_serialized() if first_launch else contextlib.nullcontext()
     # The kernel runs on the device of the input tensors.
     with torch.cuda.device(sino_batch.device), compile_lock:
-        _multiaxis_back_kernel[grid](
-            *contract, sino_t, out,
-            int(num_views), int(num_pixels), int(num_channels),
-            kernel_order.stored_rows, launch_band, int(slice_start), int(num_slices),
-            int(num_channels) * kernel_order.stored_rows, float(num_rows_r),
-            DET_CHANNEL_RADIUS=int(det_channel_radius),
-            DET_ROW_RADIUS=int(det_row_radius), FIRST_ROW=kernel_order.first_row,
-            COEFF_POWER=int(coeff_power), ACCUMULATE=target is not None,
-            BLOCK_P=block_p, GROUPS=groups, GROUP_SLICES=group_slices,
-            num_warps=MULTIAXIS_BACK_NUM_WARPS,
-            num_stages=MULTIAXIS_BACK_NUM_STAGES)
+        for first_slice, num_programs, sizes in _back_slice_ranges(
+                launch_band, MULTIAXIS_BACK_NUM_WARPS, MULTIAXIS_BACK_MAX_GROUPS):
+            _multiaxis_back_kernel[-(-num_pixels // sizes['BLOCK_P']), num_programs](
+                *contract, sino_t, out,
+                int(num_views), int(num_pixels), int(num_channels),
+                kernel_order.stored_rows, launch_band, int(slice_start), first_slice,
+                int(num_slices), int(num_channels) * kernel_order.stored_rows,
+                float(num_rows_r),
+                DET_CHANNEL_RADIUS=int(det_channel_radius),
+                DET_ROW_RADIUS=int(det_row_radius), FIRST_ROW=kernel_order.first_row,
+                COEFF_POWER=int(coeff_power), ACCUMULATE=target is not None, **sizes,
+                num_warps=MULTIAXIS_BACK_NUM_WARPS,
+                num_stages=MULTIAXIS_BACK_NUM_STAGES)
     _COMPILED_LAUNCH_KEYS.add(launch_key)
     if target is not None:
         return accumulate_into
