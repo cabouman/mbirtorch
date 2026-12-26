@@ -23,9 +23,9 @@ from .multiaxis_parallel import (_multiaxis_back_view_batch,
 from .projectors import compile_serialized
 # The Triton helper functions come from the cone-beam module.  All kernels share
 # _COMPILED_LAUNCH_KEYS, and each key starts with the name of its kernel.
-from .triton_cone import (_COMPILED_LAUNCH_KEYS, _cone_kernel_order, _jit,
-                          _back_block_sizes, _padded_accumulator, _tap_range,
-                          _tile_size, _tl_abs, _tl_floor, tl, triton)
+from .triton_cone import (_COMPILED_LAUNCH_KEYS, _atomic_add, _back_block_sizes,
+                          _cone_kernel_order, _forward_tile_size, _jit, _padded_accumulator,
+                          _tap_range, _tl_abs, _tl_floor, _use_add_assembly, tl, triton)
 
 _F32 = torch.float32
 
@@ -373,7 +373,8 @@ def _multiaxis_forward_kernel(n_p_ptr, centers_ptr, m0_ptr,
                               slope_floor, k_center_lo, k_center_hi,
                               DET_CHANNEL_RADIUS: tl.constexpr,
                               SLICE_RADIUS: tl.constexpr, VIEW_GROUP: tl.constexpr,
-                              BLOCK_P: tl.constexpr, BLOCK_R: tl.constexpr):
+                              BLOCK_P: tl.constexpr, BLOCK_R: tl.constexpr,
+                              ADD_ASSEMBLY: tl.constexpr):
     """This function is the Triton forward projection kernel.  Each program computes one block of
     pixels and one view.  It computes all detector rows, ``BLOCK_R`` at a time.
 
@@ -460,13 +461,9 @@ def _multiaxis_forward_kernel(n_p_ptr, centers_ptr, m0_ptr,
             w_chan = tl.minimum(w_chan, clip_c) * weight_scale
             n_chan = tl.minimum(tl.maximum(n_tap, 0), num_channels - 1)
             out_ptrs = (out_view_ptr + n_chan * out_row_stride)[:, None] + r_offs[None, :]
-            # Relaxed ordering is enough, because no program reads the output while the kernel runs.
-            # The default ordering, acq_rel, also orders each add against the other memory accesses.
-            # Relaxed ordering made this kernel 1.7 to 1.8 times as fast on an H100 under Triton 3.8
-            # and 3.9 (2026-11-27).
-            tl.atomic_add(out_ptrs, w_chan[:, None] * det_col, sem="relaxed",
-                          mask=tile_mask & ((n_tap >= 0) & (n_tap < num_channels)
-                                            & (w_chan > 0.0))[:, None])
+            _atomic_add(out_ptrs, w_chan[:, None] * det_col,
+                        tile_mask & ((n_tap >= 0) & (n_tap < num_channels)
+                                     & (w_chan > 0.0))[:, None], ADD_ASSEMBLY)
 
 
 @torch.compiler.disable
@@ -552,10 +549,8 @@ def _multiaxis_forward_view_batch_triton(values, pixel_indices,
     out_view_stride, row_stride, _ = out.stride()
     check_int32_indices(num_views, num_pixels, out_view_stride)
 
-    block_p = _tile_size(MULTIAXIS_FWD_BLOCK_P, num_pixels,
-                         MULTIAXIS_FWD_MIN_TILE)
-    block_r = _tile_size(MULTIAXIS_FWD_BLOCK_R, launch_rows,
-                         MULTIAXIS_FWD_MIN_TILE)
+    block_p = _forward_tile_size(MULTIAXIS_FWD_BLOCK_P, num_pixels, MULTIAXIS_FWD_MIN_TILE)
+    block_r = _forward_tile_size(MULTIAXIS_FWD_BLOCK_R, launch_rows, MULTIAXIS_FWD_MIN_TILE)
     grid = (-(-num_pixels // block_p) * MULTIAXIS_FWD_VIEW_GROUP,
             -(-num_views // MULTIAXIS_FWD_VIEW_GROUP))
     # The columns of ``values`` past the last slice of the volume are padding.
@@ -579,6 +574,7 @@ def _multiaxis_forward_view_batch_triton(values, pixel_indices,
             _SLOPE_FLOOR, k_center_lo, k_center_hi,
             DET_CHANNEL_RADIUS=int(det_channel_radius), SLICE_RADIUS=slice_radius,
             VIEW_GROUP=MULTIAXIS_FWD_VIEW_GROUP, BLOCK_P=block_p, BLOCK_R=block_r,
+            ADD_ASSEMBLY=_use_add_assembly(),
             num_warps=MULTIAXIS_FWD_NUM_WARPS,
             num_stages=MULTIAXIS_FWD_NUM_STAGES)
     _COMPILED_LAUNCH_KEYS.add(launch_key)

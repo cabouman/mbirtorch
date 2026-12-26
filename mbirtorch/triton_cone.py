@@ -59,6 +59,8 @@ _tl_sqrt = _tl_builtin('sqrt')
 # plain range when the installed triton has no static_range.
 _tap_range = _tl_builtin('static_range') or range
 
+# This is the architecture of the AMD GPUs MI210, MI250, and MI250X.
+MI200_ARCHITECTURE = 'gfx90a'
 # One program of the back kernels for cone beam and multi-axis parallel beam computes at most this
 # many slices of a pixel.  The number of GPU registers limits it.
 BACK_BLOCK_SLICES = 512
@@ -404,6 +406,50 @@ def _cone_back_view_peak_bytes(num_pixels, num_band_rows, args):
 _cone_back_view_batch_triton._view_peak_bytes = _cone_back_view_peak_bytes
 
 
+def _use_add_assembly():
+    """This function returns True on AMD GPUs of the MI200 series.  Triton 3.8 and 3.9 compile an
+    atomic addition to a loop for these GPUs.  The forward kernels use an assembly instruction
+    instead."""
+    return triton.runtime.driver.active.get_current_target().arch == MI200_ARCHITECTURE
+
+
+def _forward_tile_size(cap, extent, min_tile):
+    """This function returns the tile size of a forward kernel for an axis of length ``extent``.
+
+    With the assembly instruction, the tile size is always ``cap``.  A smaller tile can have fewer
+    values than a program has threads.  Several threads would then add the same value.
+    """
+    return int(cap) if _use_add_assembly() else _tile_size(cap, extent, min_tile)
+
+
+@_jit
+def _atomic_add(pointers, values, mask, ADD_ASSEMBLY: tl.constexpr):
+    """This function adds ``values`` to the float32 numbers at ``pointers`` where ``mask`` is True.
+
+    Several Triton programs can add to the same number at the same time.  If ``ADD_ASSEMBLY`` is
+    True, the function uses an instruction of AMD GPUs that Triton does not use.  This instruction
+    needs an array in the GPU's own memory, where PyTorch stores its tensors.  It also needs at
+    least as many values as the program has threads (see ``_forward_tile_size``).
+    """
+    if ADD_ASSEMBLY:
+        # The first two lines turn off the threads whose mask is False.  The last line turns
+        # them on again.
+        tl.inline_asm_elementwise(
+            asm="v_cmp_ne_u32_e32 vcc, 0, $3\n"
+                "s_and_saveexec_b64 $0, vcc\n"
+                "global_atomic_add_f32 $1, $2, off\n"
+                "s_mov_b64 exec, $0",
+            constraints="=&s,v,v,v,~{vcc},~{scc},~{memory}",
+            args=[pointers.to(tl.int64), values, mask.to(tl.int32)],
+            dtype=tl.int64, is_pure=False, pack=1)
+    else:
+        # Relaxed ordering is enough, because no program reads the output while the kernel
+        # runs.  The default ordering, acq_rel, also orders each add against the other
+        # memory accesses.  Relaxed ordering made the cone kernel 1.7 times as fast on an H100
+        # under Triton 3.8 and 3.9 (2026-11-27).
+        tl.atomic_add(pointers, values, sem="relaxed", mask=mask)
+
+
 @_jit
 def _cone_forward_kernel(n_p_ptr, centers_ptr, w_p_c_ptr, weight_scale_ptr,
                          m0_ptr, w_p_r_ptr, elevation_mag_ptr, z_offset_ptr,
@@ -414,7 +460,8 @@ def _cone_forward_kernel(n_p_ptr, centers_ptr, w_p_c_ptr, weight_scale_ptr,
                          k_center_lo, k_center_hi,
                          DET_CHANNEL_RADIUS: tl.constexpr,
                          VOX_SLICE_RADIUS: tl.constexpr, VIEW_GROUP: tl.constexpr,
-                         BLOCK_P: tl.constexpr, BLOCK_R: tl.constexpr):
+                         BLOCK_P: tl.constexpr, BLOCK_R: tl.constexpr,
+                         ADD_ASSEMBLY: tl.constexpr):
     """This function is the Triton forward projection kernel.  Each Triton program computes
     one block of pixels and one view.  It computes all detector rows, ``BLOCK_R`` at a time.
 
@@ -505,13 +552,9 @@ def _cone_forward_kernel(n_p_ptr, centers_ptr, w_p_c_ptr, weight_scale_ptr,
             w_chan = tl.minimum(w_chan, tl.minimum(w_p_c, 1.0)) * weight_scale
             n_chan = tl.minimum(tl.maximum(n_tap, 0), num_channels - 1)
             out_ptrs = (out_view_ptr + n_chan * row_stride)[:, None] + r_offs[None, :]
-            # Relaxed ordering is enough, because no program reads the output while the kernel
-            # runs.  The default ordering, acq_rel, also orders each add against the other
-            # memory accesses.  Relaxed ordering made this kernel 1.7 times as fast on an H100
-            # under Triton 3.8 and 3.9 (2026-11-27).
-            tl.atomic_add(out_ptrs, w_chan[:, None] * det_col, sem="relaxed",
-                          mask=tile_mask & ((n_tap >= 0) & (n_tap < num_channels)
-                                            & (w_chan > 0.0))[:, None])
+            _atomic_add(out_ptrs, w_chan[:, None] * det_col,
+                        tile_mask & ((n_tap >= 0) & (n_tap < num_channels)
+                                     & (w_chan > 0.0))[:, None], ADD_ASSEMBLY)
 
 
 @torch.compiler.disable
@@ -572,8 +615,8 @@ def _cone_forward_view_batch_triton(values, pixel_indices, view_params_batch,
     out_view_stride, row_stride, _ = out.stride()
     check_int32_indices(num_views, num_pixels, out_view_stride)
 
-    block_p = _tile_size(CONE_FWD_BLOCK_P, num_pixels, CONE_FWD_MIN_TILE)
-    block_r = _tile_size(CONE_FWD_BLOCK_R, launch_rows, CONE_FWD_MIN_TILE)
+    block_p = _forward_tile_size(CONE_FWD_BLOCK_P, num_pixels, CONE_FWD_MIN_TILE)
+    block_r = _forward_tile_size(CONE_FWD_BLOCK_R, launch_rows, CONE_FWD_MIN_TILE)
     grid = (-(-num_pixels // block_p) * CONE_FWD_VIEW_GROUP,
             -(-num_views // CONE_FWD_VIEW_GROUP))
     inv_sdd = (0.0 if math.isinf(float(source_detector_dist))
@@ -600,6 +643,7 @@ def _cone_forward_view_batch_triton(values, pixel_indices, view_params_batch,
             k_center_lo, k_center_hi,
             DET_CHANNEL_RADIUS=int(det_channel_radius), VOX_SLICE_RADIUS=slice_radius,
             VIEW_GROUP=CONE_FWD_VIEW_GROUP, BLOCK_P=block_p, BLOCK_R=block_r,
+            ADD_ASSEMBLY=_use_add_assembly(),
             num_warps=CONE_FWD_NUM_WARPS, num_stages=CONE_FWD_NUM_STAGES)
     _COMPILED_LAUNCH_KEYS.add(launch_key)
     if accumulate_into is not None:
