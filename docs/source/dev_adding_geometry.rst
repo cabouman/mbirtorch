@@ -90,10 +90,15 @@ parallel beam each have a forward and a back kernel, in ``triton_parallel.py``,
 
 The kernels store a sinogram in another order than the rest of the code, so that neighboring
 detector rows are adjacent in memory.  The class ``KernelOrder`` in ``projectors.py`` describes
-this order.  A pair of kernels can offer its order to the reconstruction through the attribute
-``_kernel_order``.  The kernels then accept the additional argument ``kernel_order``.  If it is
-given, the kernels read and write sinograms in this order, and the reconstruction needs no copy
-of the sinogram for each projection.
+this order.  The reconstruction can store its sinograms in the same order.  It then needs no copy
+of the sinogram for each projection.  A geometry supports this if it meets three conditions:
+
+- Both kernels have the attribute ``_kernel_order``.  This is a function that returns the
+  ``KernelOrder`` for a number of detector rows, a number of channels, and a ``det_row_radius``.
+- ``_view_batch_args`` returns a value with the name ``det_row_radius``.
+- Both kernels accept the argument ``kernel_order``.  If it is given, the back kernel reads a
+  sinogram in this order.  The forward kernel adds its result to the array ``accumulate_into``,
+  which is stored in this order.
 
 A kernel is used only after two checks pass, both in ``kernel_availability.py``.  Once per
 process, a small Triton kernel is compiled and run to confirm that Triton works on the machine.

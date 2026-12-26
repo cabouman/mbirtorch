@@ -3,9 +3,11 @@
 The estimate is computed from the array sizes, before the reconstruction starts.  The code
 divides the reconstruction into steps, which it calls phases, and sums the bytes of each step.
 mbirtorch uses the estimate to choose how many GPUs to use.  If the reconstruction does not
-fit on the available GPUs, mbirtorch raises an error.  mbirtorch does not check memory when it
-uses one GPU, when the user sets the GPUs with ``configure_devices``, or when the devices are
-not CUDA devices.  In this module, a cylinder array has shape (pixels, slices).
+fit on the available GPUs, mbirtorch raises an error.  mbirtorch does not make this check when
+it uses one GPU, when the user sets the GPUs with ``configure_devices``, or when the devices are
+not CUDA devices.  The VCD loop also uses the estimate, on any number of CUDA devices.  It stores
+its sinograms in the order of the kernels only if the estimated memory fits on these devices.
+In this module, a cylinder array has shape (pixels, slices).
 """
 
 import math
@@ -38,6 +40,9 @@ PROX_CYLINDERS = 4
 # These are the numbers of cylinder arrays that direction_worker and apply_worker hold at once.
 DIRECTION_CYLINDERS = 7
 APPLY_CYLINDERS = 2
+# These are the numbers of temporary sinograms that lin_quad_worker holds at once in eager mode.
+LINE_SEARCH_SINOGRAMS_WEIGHTED = 2
+LINE_SEARCH_SINOGRAMS_UNWEIGHTED = 1
 # A forward projection on several GPUs holds this many copied batches of cylinder arrays at
 # once.  The copy of the next batch overlaps the projection of the current batch.
 CYLINDER_TRANSFER_COPIES = 3
@@ -310,6 +315,8 @@ class MemoryEstimateInputs:
     back_adds_into_output: bool = False
     # The number of rows that the VCD loop stores in its sinograms.  None means sino_rows.
     vcd_sino_rows: int = None
+    # The number of temporary sinograms that the exact line search of the subset update holds.
+    line_search_sinograms: int = 0
 
     @property
     def n_devices(self):
@@ -1051,6 +1058,13 @@ def estimate_peak_device_bytes(plan):
                 ('delta sinogram', per_dev(vcd_sino_dev)),
             ],
         }
+        if plan.line_search_sinograms:
+            sub_phases['line search'] = [
+                ('update direction', per_dev(lambda i: cyl(i, p_sub))),
+                ('delta sinogram', per_dev(vcd_sino_dev)),
+                ('temporary sinograms', per_dev(
+                    lambda i: plan.line_search_sinograms * vcd_sino_dev(i))),
+            ]
         loop_base_terms = constant_terms + list(persistent.items())
         for name, terms in sub_phases.items():
             all_terms = terms + [('subset indices', index_bytes),
@@ -1091,6 +1105,20 @@ def qggmrf_cylinder_count(model):
         if 'qggmrf' in key:
             return QGGMRF_CYLINDERS_EAGER
     return QGGMRF_CYLINDERS_COMPILED
+
+
+def line_search_sinogram_count(model, weighted):
+    """This function returns the number of temporary sinograms that the exact line search of the
+    subset update holds.  ``weighted`` is True if the reconstruction has weights.
+
+    The compiled line search holds no temporary sinogram.
+    """
+    from . import projectors
+    compiled = model.compile_enabled and not any('_forward_lin_quad' in key
+                                                 for key in projectors._COMPILE_ERRORS)
+    if compiled:
+        return 0
+    return LINE_SEARCH_SINOGRAMS_WEIGHTED if weighted else LINE_SEARCH_SINOGRAMS_UNWEIGHTED
 
 
 def plan_from_model(model, devices, workload='recon', partition_sequence=None,
@@ -1180,6 +1208,10 @@ def plan_from_model(model, devices, workload='recon', partition_sequence=None,
         back_adds_into_output=(not denoising and bool(getattr(
             model._view_batch_bodies()[1], '_adds_into_output', False))),
         vcd_sino_rows=None if kernel_order is None else kernel_order.stored_rows,
+        # If kernel_order is None, the estimate leaves out these temporary sinograms, because a
+        # stricter check would refuse some reconstructions that fit in memory.
+        line_search_sinograms=(0 if kernel_order is None else
+                               line_search_sinogram_count(model, weights is not None)),
     )
 
 

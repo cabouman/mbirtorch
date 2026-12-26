@@ -173,7 +173,8 @@ class TomographyModel(ParameterHandler):
         self._size_limit_fallback = None
         self._size_limit_held = None
         # The memory check runs when mbirtorch chooses the devices.  A later change to this value
-        # has no effect until the shapes change.
+        # has no effect until the shapes change.  _vcd_kernel_order checks the memory in every
+        # case.
         self.skip_memory_check = False
         self.memory_check_margin = 0.15
         # Only the tests read these two values.
@@ -1223,12 +1224,8 @@ class TomographyModel(ParameterHandler):
         ``devices``.  It also returns the table rows that an error message uses to report the
         result.  ``kernel_order`` is the order in which the VCD loop stores its sinograms."""
         budgets = [_memory_estimate.device_budget_bytes(d) for d in devices]
-        # The VCD loop copies the caller's weights and error sinogram if they are stored in
-        # another order.  Their memory then does not reduce the memory that the loop needs.
-        arrays = [array for name, array in call_arrays.items()
-                  if name not in ('weights', 'init_error_sinogram')
-                  or self._vcd_uses_memory_of(array, kernel_order)]
-        bytes_already_on_devices = _memory_estimate.bytes_already_on_devices(devices, arrays)
+        bytes_already_on_devices = _memory_estimate.bytes_already_on_devices(
+            devices, self._arrays_that_vcd_reuses(call_arrays, kernel_order))
         return _memory_estimate.layout_fits(
             estimate, budgets, bytes_already_on_devices, margin=self.memory_check_margin)
 
@@ -1388,21 +1385,26 @@ class TomographyModel(ParameterHandler):
 
         In the order of the kernels, no projection copies a sinogram, but the rows of zeros need
         memory.  The loop uses this order only if the estimated peak memory fits on the devices.
-        The choice of the devices does not depend on the order, so every reconstruction that fits
-        in memory with the usual shape still runs.  The method also returns None if a subclass
-        replaces a method of the loop by a method without the argument ``kernel_order``.
-        ``call_arrays`` are the arguments of :meth:`_estimate_memory` that describe the
-        reconstruction."""
+        The choice of the devices does not depend on the order, so a reconstruction that fits in
+        memory only with the usual shape still runs.  ``call_arrays`` are the arguments of
+        :meth:`_estimate_memory` that describe the reconstruction."""
         kernel_order = self.projector_functions.kernel_order()
-        methods = (self.sparse_forward_project, self.sparse_back_project,
-                   self.create_vcd_subset_updater)
-        if kernel_order is None or any('kernel_order' not in inspect.signature(method).parameters
-                                       for method in methods):
+        if kernel_order is None or not self._vcd_accepts_kernel_order():
             return None
         estimate = self._estimate_memory(kernel_order=kernel_order, **call_arrays)
         fits, _rows = self._layout_capacity(self.sino_placement.devices, estimate, call_arrays,
                                             kernel_order)
         return kernel_order if fits else None
+
+    def _vcd_accepts_kernel_order(self):
+        """This method returns False if a subclass replaces a method that VCD calls by a method
+        that accepts only sinograms with the usual shape."""
+        methods = (self._forward_project, self.sparse_forward_project, self.sparse_back_project,
+                   self.create_vcd_subset_updater)
+        # vcd_partition_iterator receives the error sinogram, but no argument tells it the order.
+        return (type(self).vcd_partition_iterator is TomographyModel.vcd_partition_iterator
+                and all('kernel_order' in inspect.signature(method).parameters
+                        for method in methods))
 
     @staticmethod
     def _sinogram_for_vcd(sinogram, kernel_order):
@@ -1417,11 +1419,21 @@ class TomographyModel(ParameterHandler):
         return stored, _sharding.on_each_tensor(kernel_order.usual_view, stored)
 
     @staticmethod
-    def _vcd_uses_memory_of(sinogram, kernel_order):
-        """This method returns False if :meth:`_sinogram_for_vcd` would copy ``sinogram``."""
-        return kernel_order is None or all(
-            kernel_order.stored_behind(tensor) is not None
-            for tensor in _memory_estimate._iter_tensors(sinogram))
+    def _arrays_that_vcd_reuses(call_arrays, kernel_order):
+        """This method returns the arrays of ``call_arrays`` whose memory a reconstruction uses
+        again.  A reconstruction makes copies of the other arrays."""
+        arrays = dict(call_arrays)
+        if kernel_order is not None:
+            for name in ('weights', 'init_error_sinogram'):
+                if any(kernel_order.stored_behind(tensor) is None
+                       for tensor in _memory_estimate._iter_tensors(arrays.get(name))):
+                    del arrays[name]
+            # Only a run that resumes from an error sinogram uses the memory of init_recon.  If
+            # kernel_order is None, the check counts init_recon as reused in every run, because
+            # a stricter check would refuse some reconstructions that fit in memory.
+            if call_arrays.get('init_error_sinogram') is None:
+                arrays.pop('init_recon', None)
+        return list(arrays.values())
 
     # This is True when detector row r maps to reconstruction slice r, as in parallel beam.
     rows_track_slices = False
@@ -1452,14 +1464,17 @@ class TomographyModel(ParameterHandler):
         Returns:
             The prepared sinogram, or the tuple (sinogram, weights) if weights were given.  The
             prepared weights can be a tensor that is not contiguous in memory, because they are
-            stored in the order in which the reconstruction uses them.
+            stored in the order in which the reconstruction uses them.  This order adds rows of
+            zeros to each view, so the prepared weights can need slightly more memory than the
+            input.
         """
         # The GPUs are chosen before the sinogram is placed on the devices.
         self._apply_device_policy(workload='direct')
         sino = self._shard_sinogram(sinogram)
         if weights is None:
             return sino
-        # The VCD loop uses the memory of these weights, so no reconstruction copies them.
+        # A reconstruction that stores its sinograms in the same order does not copy these
+        # weights.
         kernel_order = self._vcd_kernel_order(weights=weights)
         _, weights = self._sinogram_for_vcd(self._shard_sinogram(weights), kernel_order)
         return sino, weights
@@ -1547,8 +1562,10 @@ class TomographyModel(ParameterHandler):
         shape."""
         self.logger.info('Initializing error sinogram')
         # The projection becomes the error sinogram, so it is computed in the order of the VCD
-        # loop.
-        fwd = self._forward_project(init_recon, output_sharded=True, kernel_order=kernel_order)
+        # loop.  A subclass may replace the projection by a method without the argument
+        # kernel_order.
+        order = {} if kernel_order is None else {'kernel_order': kernel_order}
+        fwd = self._forward_project(init_recon, output_sharded=True, **order)
         if kernel_order is not None:
             fwd = _sharding.on_each_tensor(kernel_order.usual_view, fwd)
         if isinstance(fwd, _sharding.Shards):
