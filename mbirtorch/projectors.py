@@ -262,6 +262,7 @@ class Projectors:
             _sharding.move_shard(view_params, dev, model.dev2dev_safe)
             for dev in model.sino_placement.devices]
         self.view_params_array = self._view_params_per_dev[0]
+        self._geometry_tensors = {}
 
     def _geometry_args(self, body, device):
         """This method returns the values that the geometry passes to each call of ``body``.
@@ -272,9 +273,14 @@ class Projectors:
         args = self.model._view_batch_args()
         if not self.model.compile_enabled or getattr(body, '_mbirtorch_no_compile', False):
             return args
-        return {name: (torch.tensor(value, dtype=_F32, device=device)
-                       if isinstance(value, float) else value)
-                for name, value in args.items()}
+        for name, value in args.items():
+            if isinstance(value, float):
+                # Each copy of a number to a GPU takes time, so the tensors are kept.
+                key = (name, value, device)
+                if key not in self._geometry_tensors:
+                    self._geometry_tensors[key] = torch.tensor(value, dtype=_F32, device=device)
+                args[name] = self._geometry_tensors[key]
+        return args
 
     def _effective_view_batch(self, body, num_pixels, band_cols, args):
         """This method returns the number of views in a batch for one call of ``body``.
