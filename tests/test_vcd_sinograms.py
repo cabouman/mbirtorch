@@ -8,6 +8,7 @@ CPU, they use the torch projection functions, which a small wrapper lets accept 
 import functools
 import inspect
 import itertools
+import types
 import weakref
 
 import numpy as np
@@ -15,7 +16,7 @@ import pytest
 import torch
 
 import mbirtorch
-from mbirtorch import _memory_estimate, _sharding
+from mbirtorch import _memory_estimate, _sharding, projectors, tomography_model
 from mbirtorch.cone_beam import _cone_back_view_batch, _cone_forward_view_batch
 from mbirtorch.multiaxis_parallel import (_multiaxis_back_view_batch,
                                           _multiaxis_forward_view_batch)
@@ -331,6 +332,7 @@ def test_vcd_loop_copies_no_sinogram(geometry, devices, monkeypatch, copied_sino
             return project(*args, **kwargs)
         return recording_projection
 
+    @functools.wraps(iterate)
     def checking_iterator(*args, **kwargs):
         orders.clear()
         result = iterate(*args, **kwargs)
@@ -397,32 +399,61 @@ def test_positivity_frees_the_first_projection_of_an_update(devices, monkeypatch
 
 
 @pytest.mark.parametrize('name', ['_forward_project', 'sparse_forward_project',
-                                  'sparse_back_project', 'create_vcd_subset_updater',
-                                  'vcd_partition_iterator'])
-def test_vcd_keeps_the_usual_order_for_a_subclass_that_replaces_a_method(name,
-                                                                         copied_sinograms):
+                                  'sparse_back_project', '_initial_error_state',
+                                  'create_vcd_subset_updater', 'vcd_partition_iterator'])
+def test_vcd_keeps_the_usual_order_if_a_method_is_replaced(name, copied_sinograms):
     # The new method has the arguments that it had before kernel_order existed.
     parent = getattr(mbirtorch.ParallelBeamModel, name)
     signature = inspect.signature(parent)
-
-    def method(self, *args, **kwargs):
-        assert 'kernel_order' not in kwargs
-        return parent(self, *args, **kwargs)
-    method.__signature__ = signature.replace(parameters=[
+    signature = signature.replace(parameters=[
         parameter for key, parameter in signature.parameters.items() if key != 'kernel_order'])
-    subclass = type('Model', (mbirtorch.ParallelBeamModel,), {name: method})
+
+    def method(*args, **kwargs):
+        signature.bind(*args, **kwargs)
+        return parent(*args, **kwargs)
+    method.__signature__ = signature
 
     _, sinogram, weights = _phantom_sinogram_and_weights((9, 7, 8), 'parallel')
+    model = _small_model(geometry='parallel')
+    subclass = type('Model', (mbirtorch.ParallelBeamModel,), {name: method})
+    models = [model, _small_model(geometry='parallel', model_class=subclass),
+              _small_model(geometry='parallel')]
+    setattr(models[2], name, types.MethodType(method, models[2]))
     recons = []
-    for model_class in (mbirtorch.ParallelBeamModel, subclass):
-        model = _small_model(geometry='parallel', model_class=model_class)
+    for model in models:
         assert model.projector_functions.kernel_order() is not None
         recon, _ = model.recon(sinogram, weights=weights, max_iterations=3,
                                rng=np.random.default_rng(5), **OPTIONS)
         recons.append(recon)
         # Only the first model copies the weights into the order of the kernels.
         assert len(copied_sinograms) == 1
-    assert _rel_max(recons[1], recons[0]) <= 1e-5
+    assert max(_rel_max(recon, recons[0]) for recon in recons[1:]) <= 1e-5
+
+
+def test_vcd_runs_for_a_geometry_without_projection_functions():
+    # A geometry may replace both projection methods and leave out _view_batch_bodies.
+    other = _small_model(geometry='parallel')
+
+    class Model(mbirtorch.ParallelBeamModel):
+        _view_batch_bodies = mbirtorch.TomographyModel._view_batch_bodies
+
+        def sparse_forward_project(self, voxel_values, pixel_indices):
+            return other.sparse_forward_project(voxel_values, pixel_indices)
+
+        def sparse_back_project(self, sinogram, pixel_indices, coeff_power=1):
+            return other.sparse_back_project(sinogram, pixel_indices, coeff_power)
+
+    _, sinogram, weights = _phantom_sinogram_and_weights((9, 7, 8), 'parallel')
+    model, recons = _small_model(geometry='parallel', model_class=Model), []
+    del model._view_batch_bodies            # _small_model sets these functions on the CPU.
+    with pytest.raises(NotImplementedError):
+        model.projector_functions
+    for m in (model, other):
+        sino, prepared_weights = m.prepare_sino_for_devices(sinogram, weights)
+        recon, _ = m.recon(sino, weights=prepared_weights, max_iterations=3,
+                           rng=np.random.default_rng(5), **OPTIONS)
+        recons.append(recon)
+    assert _rel_max(*recons) <= 1e-5
 
 
 # ── the memory of the order of the kernels ───────────────────────────────────
@@ -490,6 +521,7 @@ def test_memory_check_subtracts_the_memory_that_the_loop_uses(monkeypatch):
     for in_order, in_usual_order, arrays in (
             ([stored], [stored], dict(weights=stored)),
             ([], [usual], dict(weights=usual)),
+            ([recon], [recon], dict(prox_input=recon)),
             ([], [recon], dict(init_recon=recon)),
             ([recon, stored], [recon, stored],
              dict(init_recon=recon, init_error_sinogram=stored)),
@@ -524,13 +556,27 @@ def test_memory_estimate_counts_the_stored_rows():
         for name in ('error sinogram', 'weights', 'weighted error sinogram', 'delta sinogram'):
             terms = _loop_terms(estimate, name)
             assert terms and all(per_device == [9 * rows * 8 * 4] for per_device in terms)
-        # Without torch.compile, the line search holds two temporary sinograms.
-        temporary = _loop_terms(estimate, 'temporary sinograms')
-        assert all(per_device == [2 * 9 * rows * 8 * 4] for per_device in temporary)
-        assert bool(temporary) == (order is not None)
-    model.compile_mode = 'auto'
-    estimate = model._estimate_memory(weights=weights, kernel_order=kernel_order)
-    assert not _loop_terms(estimate, 'temporary sinograms')
+
+
+@pytest.mark.parametrize('weighted,line_search,count', [
+    (True, '_forward_lin_quad_weighted', 2), (False, '_forward_lin_quad_const', 1)])
+def test_memory_estimate_counts_the_temporary_sinograms_of_the_line_search(
+        weighted, line_search, count, monkeypatch):
+    # The line search holds temporary sinograms if it is not compiled.
+    line_search = getattr(tomography_model, line_search)
+    failed_compile = {f'{line_search.__module__}.{line_search.__name__}': 'an error'}
+    model = _small_model((9, 7, 8))
+    weights = np.ones((9, 7, 8), dtype=np.float32) if weighted else None
+    for compile_mode, errors, expected in (('off', {}, count), ('auto', {}, 0),
+                                           ('auto', failed_compile, count)):
+        model.compile_mode = compile_mode
+        monkeypatch.setattr(projectors, '_COMPILE_ERRORS', errors)
+        for order in (None, model.projector_functions.kernel_order()):
+            terms = _loop_terms(model._estimate_memory(weights=weights, kernel_order=order),
+                                'temporary sinograms')
+            # The estimate for the usual order leaves them out.
+            assert bool(terms) == (order is not None and expected > 0)
+            assert all(per_device == [expected * 9 * 32 * 8 * 4] for per_device in terms)
 
 
 @pytest.mark.parametrize('enough_memory,rows', [(True, 32), (False, 7)])
@@ -561,6 +607,7 @@ def test_unweighted_recon_releases_its_array_of_ones(num_devices, monkeypatch):
         references.append(weakref.ref(ones))
         return ones
 
+    @functools.wraps(iterate)
     def recording_iterator(*args, **kwargs):
         alive.append(sum(reference() is not None for reference in references))
         return iterate(*args, **kwargs)

@@ -7,7 +7,8 @@ fit on the available GPUs, mbirtorch raises an error.  mbirtorch does not make t
 it uses one GPU, when the user sets the GPUs with ``configure_devices``, or when the devices are
 not CUDA devices.  The VCD loop also uses the estimate, on any number of CUDA devices.  It stores
 its sinograms in the order of the kernels only if the estimated memory fits on these devices.
-In this module, a cylinder array has shape (pixels, slices).
+The class ``KernelOrder`` in ``projectors.py`` describes this order.  In this module, a cylinder
+array has shape (pixels, slices).
 """
 
 import math

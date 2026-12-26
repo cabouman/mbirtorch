@@ -1388,8 +1388,12 @@ class TomographyModel(ParameterHandler):
         The choice of the devices does not depend on the order, so a reconstruction that fits in
         memory only with the usual shape still runs.  ``call_arrays`` are the arguments of
         :meth:`_estimate_memory` that describe the reconstruction."""
+        # This check comes first.  projector_functions raises an error if a geometry replaces both
+        # projection methods and does not define _view_batch_bodies.
+        if not self._vcd_accepts_kernel_order():
+            return None
         kernel_order = self.projector_functions.kernel_order()
-        if kernel_order is None or not self._vcd_accepts_kernel_order():
+        if kernel_order is None:
             return None
         estimate = self._estimate_memory(kernel_order=kernel_order, **call_arrays)
         fits, _rows = self._layout_capacity(self.sino_placement.devices, estimate, call_arrays,
@@ -1400,9 +1404,11 @@ class TomographyModel(ParameterHandler):
         """This method returns False if a subclass replaces a method that VCD calls by a method
         that accepts only sinograms with the usual shape."""
         methods = (self._forward_project, self.sparse_forward_project, self.sparse_back_project,
-                   self.create_vcd_subset_updater)
+                   self._initial_error_state, self.create_vcd_subset_updater)
         # vcd_partition_iterator receives the error sinogram, but no argument tells it the order.
-        return (type(self).vcd_partition_iterator is TomographyModel.vcd_partition_iterator
+        # For this reason, VCD uses the order only with the original method.
+        iterator = inspect.unwrap(self.vcd_partition_iterator)
+        return (getattr(iterator, '__func__', iterator) is TomographyModel.vcd_partition_iterator
                 and all('kernel_order' in inspect.signature(method).parameters
                         for method in methods))
 
@@ -2680,6 +2686,8 @@ class TomographyModel(ParameterHandler):
                            prox_input=prox_input, init_error_sinogram=init_error_sinogram)
         memory_estimate = self._apply_device_policy(**call_arrays)
         kernel_order = self._vcd_kernel_order(**call_arrays)
+        # A subclass may replace a method by one without the argument kernel_order.
+        order = {} if kernel_order is None else {'kernel_order': kernel_order}
         if memory_estimate is not None:
             # The recorded estimate describes the order in which the loop stores its sinograms.
             memory_estimate = self._record_memory_estimate(
@@ -2725,7 +2733,7 @@ class TomographyModel(ParameterHandler):
         else:
             error_sinogram, init_recon = self._initial_error_state(
                 sinogram, init_recon, weights, constant_weights,
-                scale_recon_to_sinogram, kernel_order)
+                scale_recon_to_sinogram, **order)
 
         sinogram = None
         stored_error, error_sinogram = self._sinogram_for_vcd(
@@ -2777,8 +2785,6 @@ class TomographyModel(ParameterHandler):
                                              self.sino_placement)
         stored_error = self._as_shards(stored_error, self.sino_placement)
 
-        # A subclass may replace this method by a method without the argument kernel_order.
-        order = {} if kernel_order is None else {'kernel_order': kernel_order}
         vcd_subset_updater = self.create_vcd_subset_updater(
             fm_hessian, weights=stored_weights, prox_input=prox_input, **order)
 
