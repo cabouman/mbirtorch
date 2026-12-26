@@ -110,7 +110,9 @@ def _parallel_back_kernel(n_p_ptr, centers_ptr, w_p_c_ptr, weight_scale_ptr,
 
     acc = tl.zeros((BLOCK_P, BLOCK_R), dtype=tl.float32)
     for v in range(num_views):
-        pix_base = v.to(tl.int64) * num_pixels + p_offs
+        # These indices fit in int32, because the memory limit of one batch of views keeps
+        # each array well below 2**31 values.
+        pix_base = v * num_pixels + p_offs
         n_p = tl.load(n_p_ptr + pix_base, mask=p_mask, other=0.0)
         centers = tl.load(centers_ptr + pix_base, mask=p_mask, other=0)
         # These are scalars for each view.  In parallel beam, the projected
@@ -118,7 +120,7 @@ def _parallel_back_kernel(n_p_ptr, centers_ptr, w_p_c_ptr, weight_scale_ptr,
         w_p_c = tl.load(w_p_c_ptr + v)
         weight_scale = tl.load(weight_scale_ptr + v)
         clip = tl.minimum(w_p_c, 1.0)
-        sino_view_ptr = sino_ptr + v.to(tl.int64) * sino_view_stride
+        sino_view_ptr = sino_ptr + v * sino_view_stride
         n_dist = n_p - centers.to(tl.float32)
 
         for tc in _tap_range(-DET_CHANNEL_RADIUS, DET_CHANNEL_RADIUS + 1):
@@ -133,7 +135,7 @@ def _parallel_back_kernel(n_p_ptr, centers_ptr, w_p_c_ptr, weight_scale_ptr,
                 w_chan = w_chan * w_chan
             # The views are channel major.  As a result, the row axis is
             # contiguous, and each tile reads memory with unit stride.
-            row_ptr = sino_view_ptr + n_tap.to(tl.int64) * row_stride
+            row_ptr = sino_view_ptr + n_tap * row_stride
             vals = tl.load(row_ptr[:, None] + r_offs[None, :],
                            mask=tile_mask & live[:, None], other=0.0)
             acc = acc + w_chan[:, None] * vals
