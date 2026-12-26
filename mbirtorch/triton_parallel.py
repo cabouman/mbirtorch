@@ -20,9 +20,8 @@ from .parallel_beam import _parallel_back_view_batch, _parallel_hfan_math
 from .projectors import KernelOrder, compile_serialized
 # The Triton helpers come from the cone-beam module.  All four kernels share
 # _COMPILED_LAUNCH_KEYS, and every key starts with the name of its kernel.
-from .triton_cone import (_COMPILED_LAUNCH_KEYS, _atomic_add, _forward_tile_size, _jit,
-                          _padded_accumulator, _tap_range, _tile_size, _tl_abs,
-                          _use_add_assembly, tl, triton)
+from .triton_cone import (_COMPILED_LAUNCH_KEYS, _jit, _padded_accumulator,
+                          _tap_range, _tile_size, _tl_abs, tl, triton)
 
 _F32 = torch.float32
 
@@ -310,7 +309,7 @@ def _parallel_forward_kernel(n_p_ptr, centers_ptr, w_p_c_ptr,
                              num_pixels, num_channels, num_cols,
                              out_view_stride,
                              DET_CHANNEL_RADIUS: tl.constexpr, BLOCK_P: tl.constexpr,
-                             BLOCK_R: tl.constexpr, ADD_ASSEMBLY: tl.constexpr):
+                             BLOCK_R: tl.constexpr):
     """This function is the Triton forward projection kernel that loops over
     the channel taps.  It runs one program for each triple (pixel block,
     column block, view) of the sinogram.  It computes
@@ -352,9 +351,11 @@ def _parallel_forward_kernel(n_p_ptr, centers_ptr, w_p_c_ptr,
         n_chan = tl.minimum(tl.maximum(n_tap, 0), num_channels - 1)
         out_ptrs = (out_view_ptr + n_chan.to(tl.int64)[:, None] * num_cols
                     + r_offs[None, :])
-        _atomic_add(out_ptrs, w_chan[:, None] * vals,
-                    tile_mask & ((n_tap >= 0)
-                                 & (n_tap < num_channels))[:, None], ADD_ASSEMBLY)
+        # Relaxed ordering is enough, because no program reads the output while the kernel runs.
+        # The default ordering, acq_rel, also orders each add against the other memory accesses.
+        tl.atomic_add(out_ptrs, w_chan[:, None] * vals, sem="relaxed",
+                      mask=tile_mask & ((n_tap >= 0)
+                                        & (n_tap < num_channels))[:, None])
 
 
 @_jit
@@ -366,8 +367,7 @@ def _parallel_forward_sorted_kernel(n_p_ptr, centers_ptr, w_p_c_ptr,
                                     WINDOW: tl.constexpr,
                                     DET_CHANNEL_RADIUS: tl.constexpr,
                                     BLOCK_P: tl.constexpr,
-                                    BLOCK_R: tl.constexpr,
-                                    ADD_ASSEMBLY: tl.constexpr):
+                                    BLOCK_R: tl.constexpr):
     """This function is the Triton forward projection kernel that sorts the
     pixels by channel.  It runs one program for each triple (pixel block,
     column block, view block).  In each view, the pixels are sorted by the
@@ -425,13 +425,13 @@ def _parallel_forward_sorted_kernel(n_p_ptr, centers_ptr, w_p_c_ptr,
                         + c_addr.to(tl.int64)[:, None] * num_cols
                         + r_offs[None, :])
             # This mask stops channels beyond the span of the tile from doing
-            # an atomic add.
-            _atomic_add(win_ptrs, out_window,
-                        (v_ok
-                         & ((j <= (c_hi - c_lo))
-                            & (c >= 0)
-                            & (c < num_channels))[:, None]
-                         & r_mask[None, :]), ADD_ASSEMBLY)
+            # an atomic add.  The ordering is relaxed, as in the tap loop below.
+            tl.atomic_add(win_ptrs, out_window, sem="relaxed",
+                          mask=(v_ok
+                                & ((j <= (c_hi - c_lo))
+                                   & (c >= 0)
+                                   & (c < num_channels))[:, None]
+                                & r_mask[None, :]))
         else:
             for tc in _tap_range(0, 2 * DET_CHANNEL_RADIUS + 1):
                 n_tap = centers + (tc - DET_CHANNEL_RADIUS)
@@ -443,10 +443,13 @@ def _parallel_forward_sorted_kernel(n_p_ptr, centers_ptr, w_p_c_ptr,
                 out_ptrs = (out_view_ptr
                             + n_chan.to(tl.int64)[:, None] * num_cols
                             + r_offs[None, :])
-                _atomic_add(out_ptrs, w_chan[:, None] * vals,
-                            (v_ok & tile_mask
-                             & ((n_tap >= 0)
-                                & (n_tap < num_channels))[:, None]), ADD_ASSEMBLY)
+                # Relaxed ordering is enough, because no program reads the output while the
+                # kernel runs.  The default ordering, acq_rel, also orders each add against the
+                # other memory accesses.
+                tl.atomic_add(out_ptrs, w_chan[:, None] * vals, sem="relaxed",
+                              mask=(v_ok & tile_mask
+                                    & ((n_tap >= 0)
+                                       & (n_tap < num_channels))[:, None]))
 
 
 @torch.compiler.disable
@@ -518,8 +521,8 @@ def _parallel_forward_view_batch_triton(values, pixel_indices,
                               device=values.device)
         block_p = PARALLEL_SORTED_BLOCK_P
         block_r = max(PARALLEL_SORTED_MIN_R,
-                      _forward_tile_size(PARALLEL_SORTED_BLOCK_R, launch_cols,
-                                         PARALLEL_SORTED_MIN_R))
+                      _tile_size(PARALLEL_SORTED_BLOCK_R, launch_cols,
+                                 PARALLEL_SORTED_MIN_R))
         grid = (-(-num_pixels // block_p), -(-launch_cols // block_r),
                 -(-num_views // PARALLEL_SORTED_VIEW_CHUNK))
         launch_key = ('pfwd_sorted', values.device.index, int(det_channel_radius),
@@ -536,7 +539,7 @@ def _parallel_forward_view_batch_triton(values, pixel_indices,
                 VIEW_CHUNK=PARALLEL_SORTED_VIEW_CHUNK,
                 WINDOW=PARALLEL_SORTED_WINDOW,
                 DET_CHANNEL_RADIUS=int(det_channel_radius), BLOCK_P=block_p,
-                BLOCK_R=block_r, ADD_ASSEMBLY=_use_add_assembly(),
+                BLOCK_R=block_r,
                 num_warps=PARALLEL_SORTED_NUM_WARPS,
                 num_stages=PARALLEL_SORTED_NUM_STAGES)
         _COMPILED_LAUNCH_KEYS.add(launch_key)
@@ -558,8 +561,10 @@ def _parallel_forward_view_batch_triton(values, pixel_indices,
         out = torch.zeros((num_views, num_channels, launch_cols), dtype=_F32,
                           device=values.device)
 
-    block_p = _forward_tile_size(PARALLEL_FWD_BLOCK_P, num_pixels, PARALLEL_FWD_MIN_TILE)
-    block_r = _forward_tile_size(PARALLEL_FWD_BLOCK_R, launch_cols, PARALLEL_FWD_MIN_TILE)
+    block_p = _tile_size(PARALLEL_FWD_BLOCK_P, num_pixels,
+                         PARALLEL_FWD_MIN_TILE)
+    block_r = _tile_size(PARALLEL_FWD_BLOCK_R, launch_cols,
+                         PARALLEL_FWD_MIN_TILE)
     grid = (-(-num_pixels // block_p), -(-launch_cols // block_r),
             num_views)
     launch_key = ('pfwd', values.device.index, int(det_channel_radius), block_p,
@@ -575,7 +580,6 @@ def _parallel_forward_view_batch_triton(values, pixel_indices,
             int(num_pixels), int(num_channels), launch_cols,
             int(num_channels) * launch_cols,
             DET_CHANNEL_RADIUS=int(det_channel_radius), BLOCK_P=block_p, BLOCK_R=block_r,
-            ADD_ASSEMBLY=_use_add_assembly(),
             num_warps=PARALLEL_FWD_NUM_WARPS,
             num_stages=PARALLEL_FWD_NUM_STAGES)
     _COMPILED_LAUNCH_KEYS.add(launch_key)

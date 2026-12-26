@@ -434,8 +434,12 @@ _cone_back_view_batch_triton._view_peak_bytes = _cone_back_view_peak_bytes
 
 def _use_add_assembly():
     """This function returns True on AMD GPUs of the MI200 series.  Triton 3.8 and 3.9 compile an
-    atomic addition to a loop for these GPUs.  The forward kernels use an assembly instruction
-    instead."""
+    atomic addition to a loop for these GPUs.  The forward kernels for cone beam and multi-axis
+    parallel beam use an assembly instruction instead.
+
+    The forward kernel for ordinary parallel beam has few atomic additions.  With the assembly
+    instruction, it took up to 6% longer on an MI210 (2026-12-26).
+    """
     return triton.runtime.driver.active.get_current_target().arch == MI200_ARCHITECTURE
 
 
