@@ -1306,7 +1306,11 @@ def bytes_already_on_devices(devices, arrays):
     totals = [0] * len(devices)
     index = {}
     for position, device in enumerate(devices):
-        index.setdefault(str(torch.device(device)), position)
+        device = torch.device(device)
+        if device.type == 'cuda' and device.index is None:
+            # This device is the current GPU.  An array on it reports a device with an index.
+            device = torch.device('cuda', torch.cuda.current_device())
+        index.setdefault(str(device), position)
     for array in arrays:
         for tensor in _iter_tensors(array):
             if tensor.device.type != 'cuda':

@@ -14,6 +14,7 @@ import weakref
 import numpy as np
 import pytest
 import torch
+from torch._subclasses.fake_tensor import FakeTensorMode
 
 import mbirtorch
 from mbirtorch import _memory_estimate, _sharding, projectors, tomography_model
@@ -538,6 +539,17 @@ def test_memory_check_subtracts_the_memory_that_the_loop_uses(monkeypatch):
                     assert model._layout_capacity(['cpu'], estimate, arrays)[0] == enough
                 else:
                     assert (model._vcd_kernel_order(**arrays) is not None) == enough
+
+
+def test_memory_check_finds_the_arrays_on_the_current_gpu(monkeypatch):
+    # On one GPU, a model uses the device 'cuda', and its arrays report the device 'cuda:0'.
+    monkeypatch.setattr(torch.cuda, 'current_device', lambda: 0)
+    with FakeTensorMode():
+        array = torch.empty((9, 7, 8), device='cuda:0')
+    size = 4 * 9 * 7 * 8
+    for devices, expected in ((['cuda'], [size]), (['cuda:0', 'cuda:1'], [size, 0]),
+                              (['cuda:1'], [0])):
+        assert _memory_estimate.bytes_already_on_devices(devices, [array]) == expected
 
 
 def _loop_terms(estimate, name):
