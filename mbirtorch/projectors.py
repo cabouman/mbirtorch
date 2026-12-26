@@ -348,10 +348,13 @@ class Projectors:
         one of them accepts only sinograms with the shape (views, rows, channels).
 
         The attribute ``_kernel_order`` of a hand-written kernel is a function.  It returns the
-        order for the arguments that the geometry passes to the kernel.  The forward and the back
-        kernel of a geometry use the same order."""
+        order for a number of detector rows, a number of channels, and a ``det_row_radius``.  The
+        forward and the back kernel of a geometry use the same order."""
         orders = [getattr(body, '_kernel_order', None) for body in self.model._view_batch_bodies()]
-        return None if None in orders else orders[0](**self.model._view_batch_args())
+        if None in orders:
+            return None
+        _, num_rows, num_channels = self.model.get_params('sinogram_shape')
+        return orders[0](num_rows, num_channels, self.model._view_batch_args()['det_row_radius'])
 
     def _effective_view_batch(self, body, num_pixels, band_cols, args):
         """This method returns the number of views in a batch for one call of ``body``.

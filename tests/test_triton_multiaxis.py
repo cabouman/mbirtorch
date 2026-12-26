@@ -79,6 +79,7 @@ from mbirtorch.triton_multiaxis import (MULTIAXIS_BACK_BLOCK_P,
                                         MULTIAXIS_FWD_MAX_SLICE_RADIUS,
                                         _multiaxis_back_view_batch_triton,
                                         _multiaxis_forward_view_batch_triton,
+                                        _multiaxis_kernel_order,
                                         _multiaxis_slice_tap_radius)
 
 requires_cuda = pytest.mark.skipif(
@@ -415,6 +416,31 @@ def test_multiaxis_forward_kernel_parity(variant):
     print(f"multiaxis forward triton parity ({variant}, "
           f"det_channel_radius={args['det_channel_radius']}): rel_max = {rel:.2e}")
     assert rel <= 1e-5
+
+
+@requires_cuda
+def test_multiaxis_forward_torch_function_adds_into_a_stored_sinogram():
+    # At this elevation, too many slices contribute to one detector row, so the wrapper calls
+    # the torch function.  The result must still go into the stored sinogram.
+    model = _ma_model()
+    _, pixel_indices, view_params, args = _body_inputs(model)
+    view_params[:, 1] = 1.55
+    _, slope, w_p_r, _, _ = _multiaxis_vertical_terms(
+        torch.zeros((6, 1), device=view_params.device), view_params[:, 0], view_params[:, 1],
+        *[args[name] for name in ('num_slices', 'delta_voxel', 'delta_voxel_row',
+                                  'delta_voxel_slice', 'delta_det_row', 'det_row_offset',
+                                  'recon_slice_offset', 'num_rows_r')])
+    assert _multiaxis_slice_tap_radius(w_p_r, slope) > MULTIAXIS_FWD_MAX_SLICE_RADIUS
+    values = _voxel_values(model, pixel_indices)
+    expected = _multiaxis_forward_view_batch(values, pixel_indices, view_params, **args)
+    kernel_order = _multiaxis_kernel_order(12, 12, args['det_row_radius'])
+    stored = kernel_order.zeros(6, values.device)
+    for _ in range(2):
+        _multiaxis_forward_view_batch_triton(values, pixel_indices, view_params,
+                                             accumulate_into=stored, kernel_order=kernel_order,
+                                             **args)
+    assert _rel_max(kernel_order.usual_view(stored), 2 * expected) <= 1e-5
+    assert not any(rows.any() for rows in kernel_order.rows_of_zeros(stored))
 
 
 @requires_cuda

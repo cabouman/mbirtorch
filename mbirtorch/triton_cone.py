@@ -202,15 +202,14 @@ def _tile_size(cap, extent, min_tile):
     return max(int(min_tile), min(int(cap), _next_pow2(extent)))
 
 
-def _cone_kernel_order(num_rows_r, num_channels, det_row_radius, **other_args):
+def _cone_kernel_order(num_rows, num_channels, det_row_radius):
     """This function returns the :class:`mbirtorch.projectors.KernelOrder` of the cone kernels.
 
-    The arguments are those of a projection function, and the function ignores ``other_args``.
     The order has as many rows of zeros as the back kernel needs.  This kernel keeps the center
     row at most ``det_row_radius`` + 1 rows outside the detector, and it reads ``det_row_radius``
     rows on each side of the center row.
     """
-    return KernelOrder(num_rows_r, num_channels, row_margin=2 * int(det_row_radius) + 1)
+    return KernelOrder(num_rows, num_channels, row_margin=2 * int(det_row_radius) + 1)
 
 
 def _padded_accumulator(accumulate_into, num_pixels, band_len, launch_band, device):

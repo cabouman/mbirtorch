@@ -14,8 +14,11 @@ import torch
 import mbirtorch
 from mbirtorch import _sharding
 from mbirtorch.cone_beam import _cone_back_view_batch, _cone_forward_view_batch
+from mbirtorch.multiaxis_parallel import (_multiaxis_back_view_batch,
+                                          _multiaxis_forward_view_batch)
 from mbirtorch.projectors import KernelOrder, Projectors
 from mbirtorch.triton_cone import _cone_kernel_order
+from mbirtorch.triton_multiaxis import _multiaxis_kernel_order
 
 DEVICES = [
     pytest.param(['cpu'], id='cpu'),
@@ -27,36 +30,48 @@ DEVICES = [
 ]
 
 
-def _forward_with_kernel_order(values, pixel_indices, view_params, accumulate_into=None,
-                               kernel_order=None, **args):
-    """This torch projection function accepts the same orders as the forward kernel."""
-    block = _cone_forward_view_batch(values, pixel_indices, view_params, **args)
-    if accumulate_into is None:
-        return block
-    kernel_order.usual_view(accumulate_into).add_(block)
-    return accumulate_into
+def _with_kernel_order(forward, back, kernel_order_function):
+    """This function wraps the two torch projection functions of a geometry.  The new functions
+    accept the same orders as the hand-written kernels of this geometry."""
+    def forward_with_kernel_order(values, pixel_indices, view_params, accumulate_into=None,
+                                  kernel_order=None, **args):
+        block = forward(values, pixel_indices, view_params, **args)
+        if accumulate_into is None:
+            return block
+        kernel_order.usual_view(accumulate_into).add_(block)
+        return accumulate_into
+
+    def back_with_kernel_order(sinogram, pixel_indices, view_params, kernel_order=None, **args):
+        if kernel_order is not None:
+            assert not any(rows.any() for rows in kernel_order.rows_of_zeros(sinogram))
+            sinogram = kernel_order.usual_view(sinogram)
+        return back(sinogram, pixel_indices, view_params, **args)
+
+    for function in (forward_with_kernel_order, back_with_kernel_order):
+        function._kernel_order = kernel_order_function
+        function._mbirtorch_no_compile = True
+    return forward_with_kernel_order, back_with_kernel_order
 
 
-def _back_with_kernel_order(sinogram, pixel_indices, view_params, kernel_order=None, **args):
-    """This torch projection function accepts the same orders as the back kernel."""
-    if kernel_order is not None:
-        assert not any(rows.any() for rows in kernel_order.rows_of_zeros(sinogram))
-        sinogram = kernel_order.usual_view(sinogram)
-    return _cone_back_view_batch(sinogram, pixel_indices, view_params, **args)
+FUNCTIONS = {
+    'cone': _with_kernel_order(_cone_forward_view_batch, _cone_back_view_batch,
+                               _cone_kernel_order),
+    'multiaxis': _with_kernel_order(_multiaxis_forward_view_batch, _multiaxis_back_view_batch,
+                                    _multiaxis_kernel_order)}
 
 
-for _function in (_forward_with_kernel_order, _back_with_kernel_order):
-    _function._kernel_order = _cone_kernel_order
-    _function._mbirtorch_no_compile = True
-
-
-def _cone_model(shape=(9, 7, 8), devices=('cpu',)):
-    """This function returns a small cone beam model whose recons use 1, 4, and 8 subsets."""
+def _small_model(shape=(9, 7, 8), devices=('cpu',), geometry='cone'):
+    """This function returns a small model whose recons use 1, 4, and 8 subsets."""
     angles = np.linspace(0, 2 * np.pi, shape[0], endpoint=False)
-    model = mbirtorch.ConeBeamModel(shape, angles, source_detector_dist=4 * shape[2],
-                                    source_iso_dist=2 * shape[2], compile_mode='off')
+    if geometry == 'cone':
+        model = mbirtorch.ConeBeamModel(shape, angles, source_detector_dist=4 * shape[2],
+                                        source_iso_dist=2 * shape[2], compile_mode='off')
+    else:
+        elevations = np.linspace(-0.4, 0.4, shape[0])
+        model = mbirtorch.MultiAxisParallelModel(shape, np.stack([angles, elevations], axis=1),
+                                                 compile_mode='off')
     if devices[0] == 'cpu':
-        model._view_batch_bodies = lambda: (_forward_with_kernel_order, _back_with_kernel_order)
+        model._view_batch_bodies = lambda: FUNCTIONS[geometry]
     model.configure_devices(devices=list(devices))
     model.set_params(no_warning=True, verbose=0, granularity=[1, 4, 8],
                      partition_sequence=[0, 1, 2, 2])
@@ -73,12 +88,15 @@ def _rel_max(out, ref):
 
 # ── the projections in the order of the kernels ──────────────────────────────
 @pytest.mark.parametrize('devices', DEVICES)
-@pytest.mark.parametrize('num_rows', [7, 16, 136])
-def test_projections_accept_the_order_of_the_kernels(num_rows, devices):
-    # The back kernel needs three rows of zeros on each side of the detector rows.  The kernels
-    # store 16 rows before the first detector row.
+@pytest.mark.parametrize('geometry,num_rows,stored_rows', [
+    # The back kernel of cone beam needs three rows of zeros on each side of the detector rows.
+    # The kernels store 16 rows before the first detector row.
+    ('cone', 7, 32), ('cone', 16, 48), ('cone', 136, 160),
+    # The multiaxis kernels only need a multiple of 16 rows.
+    ('multiaxis', 7, 16), ('multiaxis', 136, 144)])
+def test_projections_accept_the_order_of_the_kernels(geometry, num_rows, stored_rows, devices):
     shape = (9, num_rows, 8)
-    model = _cone_model(shape, devices)
+    model = _small_model(shape, devices, geometry)
     kernel_order = model.projector_functions.kernel_order()
     indices = model.full_indices_device()
     generator = torch.Generator().manual_seed(0)
@@ -95,7 +113,7 @@ def test_projections_accept_the_order_of_the_kernels(num_rows, devices):
     usual = model._gather_sinogram(model.sparse_forward_project(values, indices))
     stored = model.sparse_forward_project(values, indices, kernel_order=kernel_order)
     for tensor in _tensors(stored):
-        assert tensor.shape[1:] == (8, {7: 32, 16: 48, 136: 160}[num_rows])
+        assert tensor.shape[1:] == (8, stored_rows)
         assert not any(rows.any() for rows in kernel_order.rows_of_zeros(tensor))
     new = model._gather_sinogram(_sharding.on_each_tensor(kernel_order.usual_view, stored))
     assert _rel_max(new, usual) <= 1e-5
@@ -104,14 +122,15 @@ def test_projections_accept_the_order_of_the_kernels(num_rows, devices):
 def test_view_batches_in_the_order_of_the_kernels_have_equal_size():
     # The output exists during every batch.  A batch of 8 views and a batch of 2 views would then
     # need more memory than two batches of 5 views.
-    model, batch_sizes = _cone_model((10, 7, 8)), []
+    model, batch_sizes = _small_model((10, 7, 8)), []
+    forward, back = FUNCTIONS['cone']
 
     def recording_forward(values, pixel_indices, view_params, **kwargs):
         batch_sizes.append(len(view_params))
-        return _forward_with_kernel_order(values, pixel_indices, view_params, **kwargs)
+        return forward(values, pixel_indices, view_params, **kwargs)
     recording_forward._kernel_order = _cone_kernel_order
     recording_forward._mbirtorch_no_compile = True
-    model._view_batch_bodies = lambda: (recording_forward, _back_with_kernel_order)
+    model._view_batch_bodies = lambda: (recording_forward, back)
     model.view_batch_size = 8
     model.create_projectors()
     kernel_order = model.projector_functions.kernel_order()
@@ -127,8 +146,8 @@ def test_view_batches_in_the_order_of_the_kernels_have_equal_size():
 
 def test_kernel_order_needs_both_kernels():
     # The torch projection functions accept only the usual order.
-    model = _cone_model()
-    model._view_batch_bodies = lambda: (_forward_with_kernel_order, _cone_back_view_batch)
+    model = _small_model()
+    model._view_batch_bodies = lambda: (FUNCTIONS['cone'][0], _cone_back_view_batch)
     model.create_projectors()
     assert model.projector_functions.kernel_order() is None
 
@@ -167,15 +186,16 @@ def test_stored_sinogram_behind_a_view():
 
 
 # ── VCD with its sinograms in the order of the kernels ───────────────────────
-def _phantom_sinogram_and_weights(shape):
+def _phantom_sinogram_and_weights(shape, geometry='cone'):
     """This function returns a random volume, its sinogram, and random weights."""
     rng = np.random.default_rng(0)
-    model = _cone_model(shape)
+    model = _small_model(shape, geometry=geometry)
     phantom = rng.random(model.get_params('recon_shape'), dtype=np.float32)
     return phantom, model.forward_project(phantom), 0.5 + rng.random(shape, dtype=np.float32)
 
 
-def _in_both_orders(run, monkeypatch, shape=(9, 7, 8), devices=('cpu',), **params):
+def _in_both_orders(run, monkeypatch, shape=(9, 7, 8), devices=('cpu',), geometry='cone',
+                    **params):
     """This function calls ``run`` with a model whose VCD loop holds its sinograms in the usual
     order, and with a model whose loop holds them in the order of the kernels.  It returns the
     largest relative difference between the arrays in the two results."""
@@ -184,7 +204,7 @@ def _in_both_orders(run, monkeypatch, shape=(9, 7, 8), devices=('cpu',), **param
         with monkeypatch.context() as patch:
             if usual_order:
                 patch.setattr(Projectors, 'kernel_order', lambda self: None)
-            model = _cone_model(shape, devices)
+            model = _small_model(shape, devices, geometry)
             model.set_params(no_warning=True, **params)
             results.append(run(model))
     return max(_rel_max(new, usual) for usual, new in zip(*results))
@@ -199,9 +219,11 @@ OPTIONS = dict(stop_threshold_change_pct=0, print_logs=False, logfile_path=None)
 
 
 @pytest.mark.parametrize('devices', DEVICES)
-@pytest.mark.parametrize('case', ['weighted', 'unweighted', 'positivity', 'prox_map'])
-def test_vcd_gives_the_same_recon_in_both_orders(case, devices, monkeypatch):
-    phantom, sinogram, weights = _phantom_sinogram_and_weights((9, 7, 8))
+@pytest.mark.parametrize('geometry,case', [
+    ('cone', 'weighted'), ('cone', 'unweighted'), ('cone', 'positivity'), ('cone', 'prox_map'),
+    ('multiaxis', 'weighted')])
+def test_vcd_gives_the_same_recon_in_both_orders(geometry, case, devices, monkeypatch):
+    phantom, sinogram, weights = _phantom_sinogram_and_weights((9, 7, 8), geometry)
 
     def run(model):
         rng = np.random.default_rng(5)
@@ -211,7 +233,7 @@ def test_vcd_gives_the_same_recon_in_both_orders(case, devices, monkeypatch):
                                               **OPTIONS))
         return _arrays_of(*model.recon(sinogram, weights=None if case == 'unweighted' else weights,
                                        max_iterations=4, rng=rng, **OPTIONS))
-    assert _in_both_orders(run, monkeypatch, devices=devices,
+    assert _in_both_orders(run, monkeypatch, devices=devices, geometry=geometry,
                            positivity_flag=case == 'positivity') <= 1e-5
 
 
@@ -242,7 +264,7 @@ def copied_sinograms(monkeypatch):
 def test_vcd_loop_copies_no_sinogram(devices, monkeypatch, copied_sinograms):
     # A projection copies the sinogram if it gets no kernel_order.
     _, sinogram, weights = _phantom_sinogram_and_weights((9, 7, 8))
-    model = _cone_model(devices=devices)
+    model = _small_model(devices=devices)
     iterate, orders = model.vcd_partition_iterator, []
 
     def recording(project):
@@ -291,7 +313,7 @@ def test_vcd_continues_an_earlier_run_without_a_copy(devices, monkeypatch, copie
 
 def test_vcd_uses_the_memory_of_prepared_weights():
     # The memory check subtracts the caller's weights only if the loop uses their memory.
-    model = _cone_model((9, 7, 8))
+    model = _small_model((9, 7, 8))
     weights = torch.ones((9, 7, 8))
     _, prepared_weights = model.prepare_sino_for_devices(weights, weights)
     assert model._vcd_uses_memory_of(prepared_weights)
@@ -300,7 +322,7 @@ def test_vcd_uses_the_memory_of_prepared_weights():
 
 def test_memory_estimate_counts_the_stored_rows():
     # The kernels store 32 rows for a detector with 7 rows.
-    model = _cone_model((9, 7, 8))
+    model = _small_model((9, 7, 8))
     weights = np.ones((9, 7, 8), dtype=np.float32)
     estimate = model._estimate_memory(devices=[torch.device('cpu')], workload='recon',
                                       weights=weights)
@@ -312,7 +334,7 @@ def test_memory_estimate_counts_the_stored_rows():
 @pytest.mark.parametrize('num_devices', [1, 2])
 def test_unweighted_recon_releases_its_array_of_ones(num_devices, monkeypatch):
     # An unweighted reconstruction needs the array of ones only for the Hessian diagonal.
-    model = _cone_model(devices=['cpu'] * num_devices)
+    model = _small_model(devices=['cpu'] * num_devices)
     references, alive = [], []
     make_ones, iterate = model._sino_ones_device_form, model.vcd_partition_iterator
 
@@ -334,7 +356,7 @@ def test_unweighted_recon_releases_its_array_of_ones(num_devices, monkeypatch):
 
 
 def test_memory_estimate_counts_no_weights_in_an_unweighted_loop():
-    model = _cone_model()
+    model = _small_model()
     for weights, expected in ((None, False), (np.ones((9, 7, 8), dtype=np.float32), True)):
         estimate = model._estimate_memory(devices=[torch.device('cpu')], workload='recon',
                                           weights=weights)
