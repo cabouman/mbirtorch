@@ -48,6 +48,8 @@ MULTIAXIS_FWD_NUM_WARPS = 4
 MULTIAXIS_FWD_NUM_STAGES = 1
 MULTIAXIS_FWD_MIN_TILE = 8
 MULTIAXIS_FWD_VIEW_CHUNK = 128
+# The programs that compute the same pixels in this many views have consecutive numbers.
+MULTIAXIS_FWD_VIEW_GROUP = 4
 
 # The largest slice tap radius for which the forward wrapper launches the kernel.
 # For a larger radius, the wrapper calls the torch function instead.
@@ -362,12 +364,12 @@ def _multiaxis_forward_kernel(n_p_ptr, centers_ptr, m0_ptr,
                               w_p_c_ptr, weight_scale_ptr,
                               slope_ptr, w_p_r_ptr, l_max_ptr, scaling_ptr,
                               values_ptr, out_ptr,
-                              num_pixels, num_channels, num_rows,
+                              num_views, num_pixels, num_channels, num_rows,
                               out_row_stride, out_view_stride,
                               band_len, slice_start, num_valid_slices,
                               slope_floor, k_center_lo, k_center_hi,
                               DET_CHANNEL_RADIUS: tl.constexpr,
-                              SLICE_RADIUS: tl.constexpr,
+                              SLICE_RADIUS: tl.constexpr, VIEW_GROUP: tl.constexpr,
                               BLOCK_P: tl.constexpr, BLOCK_R: tl.constexpr):
     """This function is the Triton forward projection kernel.  Each program computes one block of
     pixels and one view.  It computes all detector rows, ``BLOCK_R`` at a time.
@@ -381,9 +383,15 @@ def _multiaxis_forward_kernel(n_p_ptr, centers_ptr, m0_ptr,
     (Vb, C, ``out_row_stride``), and the kernel adds to its values.  ``num_rows`` is the padded row
     count.  The kernel masks pixels with index ``num_pixels`` or greater.  It reads only the first
     ``num_valid_slices`` of the ``band_len`` slices in ``values``.
+
+    ``VIEW_GROUP`` consecutive programs compute the same pixels in different views.  The GPU
+    runs them at about the same time.  They read nearly the same voxels, so the L2 cache can
+    serve many of the reads.
     """
-    p_offs = tl.program_id(0) * BLOCK_P + tl.arange(0, BLOCK_P)     # (BLOCK_P,)
-    v = tl.program_id(1)
+    v = tl.program_id(1) * VIEW_GROUP + tl.program_id(0) % VIEW_GROUP
+    if v >= num_views:                     # The last group can have fewer views.
+        return
+    p_offs = tl.program_id(0) // VIEW_GROUP * BLOCK_P + tl.arange(0, BLOCK_P)  # (BLOCK_P,)
     p_mask = p_offs < num_pixels
 
     # These indices fit in int32, because the memory limit of one batch of views keeps
@@ -545,7 +553,8 @@ def _multiaxis_forward_view_batch_triton(values, pixel_indices,
                          MULTIAXIS_FWD_MIN_TILE)
     block_r = _tile_size(MULTIAXIS_FWD_BLOCK_R, launch_rows,
                          MULTIAXIS_FWD_MIN_TILE)
-    grid = (-(-num_pixels // block_p), num_views)
+    grid = (-(-num_pixels // block_p) * MULTIAXIS_FWD_VIEW_GROUP,
+            -(-num_views // MULTIAXIS_FWD_VIEW_GROUP))
     # The columns of ``values`` past the last slice of the volume are padding.
     num_valid_slices = max(0, min(band_len, int(num_slices) - int(slice_start)))
     # The kernel clamps the slice center to these bounds.
@@ -561,12 +570,12 @@ def _multiaxis_forward_view_batch_triton(values, pixel_indices,
     with torch.cuda.device(values.device), compile_lock:
         _multiaxis_forward_kernel[grid](
             *contract, values, out,
-            int(num_pixels), int(num_channels), launch_rows,
+            int(num_views), int(num_pixels), int(num_channels), launch_rows,
             row_stride, out_view_stride,
             band_len, int(slice_start), num_valid_slices,
             _SLOPE_FLOOR, k_center_lo, k_center_hi,
             DET_CHANNEL_RADIUS=int(det_channel_radius), SLICE_RADIUS=slice_radius,
-            BLOCK_P=block_p, BLOCK_R=block_r,
+            VIEW_GROUP=MULTIAXIS_FWD_VIEW_GROUP, BLOCK_P=block_p, BLOCK_R=block_r,
             num_warps=MULTIAXIS_FWD_NUM_WARPS,
             num_stages=MULTIAXIS_FWD_NUM_STAGES)
     _COMPILED_LAUNCH_KEYS.add(launch_key)
