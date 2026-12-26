@@ -212,23 +212,25 @@ def _cone_kernel_order(num_rows, num_channels, det_row_radius):
     return KernelOrder(num_rows, num_channels, row_margin=2 * int(det_row_radius) + 1)
 
 
-def _padded_accumulator(accumulate_into, num_pixels, band_len, launch_band, device):
+def _padded_accumulator(accumulate_into, num_pixels, band_len, launch_band, device,
+                        first_column=0):
     """This function returns the (num_pixels, launch_band) array that holds
     ``accumulate_into``, so that a back kernel can add into it.
 
-    A back kernel wrapper returns the first ``band_len`` columns of a (num_pixels,
-    launch_band) array.  The function returns None when ``accumulate_into`` is not such an
-    output.
+    A back kernel wrapper returns ``band_len`` columns of a (num_pixels, launch_band) array.
+    The first of them is the column ``first_column``.  The function returns None when
+    ``accumulate_into`` is not such an output.
     """
     a = accumulate_into
-    if (a.dtype != _F32 or a.device != device
+    start = a.storage_offset() - int(first_column)
+    if (a.dtype != _F32 or a.device != device or start < 0
             or tuple(a.shape) != (int(num_pixels), int(band_len))
             or tuple(a.stride()) != (int(launch_band), 1)):
         return None
-    needed_bytes = (a.storage_offset() + int(num_pixels) * int(launch_band)) * 4
+    needed_bytes = (start + int(num_pixels) * int(launch_band)) * 4
     if a.untyped_storage().nbytes() < needed_bytes:
         return None
-    return a.as_strided((int(num_pixels), int(launch_band)), (int(launch_band), 1))
+    return a.as_strided((int(num_pixels), int(launch_band)), (int(launch_band), 1), start)
 
 
 @torch.compiler.disable

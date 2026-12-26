@@ -16,9 +16,11 @@ from mbirtorch import _sharding
 from mbirtorch.cone_beam import _cone_back_view_batch, _cone_forward_view_batch
 from mbirtorch.multiaxis_parallel import (_multiaxis_back_view_batch,
                                           _multiaxis_forward_view_batch)
+from mbirtorch.parallel_beam import _parallel_back_view_batch, _parallel_forward_view_batch
 from mbirtorch.projectors import KernelOrder, Projectors
 from mbirtorch.triton_cone import _cone_kernel_order
 from mbirtorch.triton_multiaxis import _multiaxis_kernel_order
+from mbirtorch.triton_parallel import _parallel_kernel_order
 
 DEVICES = [
     pytest.param(['cpu'], id='cpu'),
@@ -45,6 +47,10 @@ def _with_kernel_order(forward, back, kernel_order_function):
         if kernel_order is not None:
             assert not any(rows.any() for rows in kernel_order.rows_of_zeros(sinogram))
             sinogram = kernel_order.usual_view(sinogram)
+            if back is _parallel_back_view_batch:
+                # In ordinary parallel beam, the slices are the detector rows.
+                start, count = args.pop('slice_start'), args.pop('band_slices')
+                sinogram = sinogram[:, start:None if count is None else start + count]
         return back(sinogram, pixel_indices, view_params, **args)
 
     for function in (forward_with_kernel_order, back_with_kernel_order):
@@ -57,7 +63,9 @@ FUNCTIONS = {
     'cone': _with_kernel_order(_cone_forward_view_batch, _cone_back_view_batch,
                                _cone_kernel_order),
     'multiaxis': _with_kernel_order(_multiaxis_forward_view_batch, _multiaxis_back_view_batch,
-                                    _multiaxis_kernel_order)}
+                                    _multiaxis_kernel_order),
+    'parallel': _with_kernel_order(_parallel_forward_view_batch, _parallel_back_view_batch,
+                                   _parallel_kernel_order)}
 
 
 def _small_model(shape=(9, 7, 8), devices=('cpu',), geometry='cone'):
@@ -66,10 +74,12 @@ def _small_model(shape=(9, 7, 8), devices=('cpu',), geometry='cone'):
     if geometry == 'cone':
         model = mbirtorch.ConeBeamModel(shape, angles, source_detector_dist=4 * shape[2],
                                         source_iso_dist=2 * shape[2], compile_mode='off')
-    else:
+    elif geometry == 'multiaxis':
         elevations = np.linspace(-0.4, 0.4, shape[0])
         model = mbirtorch.MultiAxisParallelModel(shape, np.stack([angles, elevations], axis=1),
                                                  compile_mode='off')
+    else:
+        model = mbirtorch.ParallelBeamModel(shape, angles, compile_mode='off')
     if devices[0] == 'cpu':
         model._view_batch_bodies = lambda: FUNCTIONS[geometry]
     model.configure_devices(devices=list(devices))
@@ -92,8 +102,9 @@ def _rel_max(out, ref):
     # The back kernel of cone beam needs three rows of zeros on each side of the detector rows.
     # The kernels store 16 rows before the first detector row.
     ('cone', 7, 32), ('cone', 16, 48), ('cone', 136, 160),
-    # The multiaxis kernels only need a multiple of 16 rows.
-    ('multiaxis', 7, 16), ('multiaxis', 136, 144)])
+    # The kernels of parallel beam only need a multiple of 16 rows.
+    ('multiaxis', 7, 16), ('multiaxis', 136, 144),
+    ('parallel', 7, 16), ('parallel', 16, 16), ('parallel', 136, 144)])
 def test_projections_accept_the_order_of_the_kernels(geometry, num_rows, stored_rows, devices):
     shape = (9, num_rows, 8)
     model = _small_model(shape, devices, geometry)
@@ -221,7 +232,7 @@ OPTIONS = dict(stop_threshold_change_pct=0, print_logs=False, logfile_path=None)
 @pytest.mark.parametrize('devices', DEVICES)
 @pytest.mark.parametrize('geometry,case', [
     ('cone', 'weighted'), ('cone', 'unweighted'), ('cone', 'positivity'), ('cone', 'prox_map'),
-    ('multiaxis', 'weighted')])
+    ('multiaxis', 'weighted'), ('parallel', 'weighted')])
 def test_vcd_gives_the_same_recon_in_both_orders(geometry, case, devices, monkeypatch):
     phantom, sinogram, weights = _phantom_sinogram_and_weights((9, 7, 8), geometry)
 
@@ -263,15 +274,16 @@ def copied_sinograms(monkeypatch):
 
 
 @pytest.mark.parametrize('devices', DEVICES)
-def test_vcd_loop_copies_no_sinogram(devices, monkeypatch, copied_sinograms):
+@pytest.mark.parametrize('geometry', ['cone', 'parallel'])
+def test_vcd_loop_copies_no_sinogram(geometry, devices, monkeypatch, copied_sinograms):
     # A projection copies the sinogram if it gets no kernel_order.
-    _, sinogram, weights = _phantom_sinogram_and_weights((9, 7, 8))
-    model = _small_model(devices=devices)
+    _, sinogram, weights = _phantom_sinogram_and_weights((9, 7, 8), geometry)
+    model = _small_model(devices=devices, geometry=geometry)
     iterate, orders = model.vcd_partition_iterator, []
 
     def recording(project):
         def recording_projection(*args, **kwargs):
-            orders.append(kwargs['kernel_order'])
+            orders.append(kwargs.get('kernel_order'))
             return project(*args, **kwargs)
         return recording_projection
 

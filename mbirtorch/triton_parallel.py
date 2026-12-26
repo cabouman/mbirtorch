@@ -15,9 +15,9 @@ import os
 
 import torch
 
-from ._utils import padded_kernel_width
+from ._utils import KERNEL_WIDTH_MULTIPLE, padded_kernel_width
 from .parallel_beam import _parallel_back_view_batch, _parallel_hfan_math
-from .projectors import compile_serialized
+from .projectors import KernelOrder, compile_serialized
 # The Triton helpers come from the cone-beam module.  All four kernels share
 # _COMPILED_LAUNCH_KEYS, and every key starts with the name of its kernel.
 from .triton_cone import (_COMPILED_LAUNCH_KEYS, _jit, _padded_accumulator,
@@ -72,11 +72,21 @@ def sorted_forward_enabled():
         not in ('0', 'false', 'no', 'off')
 
 
+def _parallel_kernel_order(num_rows, num_channels, det_row_radius):
+    """This function returns the :class:`mbirtorch.projectors.KernelOrder` of the parallel-beam
+    kernels.
+
+    Detector row r is slice r, so the kernels need no rows of zeros, and the function ignores
+    ``det_row_radius``.
+    """
+    return KernelOrder(num_rows, num_channels, row_margin=0)
+
+
 @_jit
 def _parallel_back_kernel(n_p_ptr, centers_ptr, w_p_c_ptr, weight_scale_ptr,
                           sino_ptr, out_ptr,
                           num_views, num_pixels, num_channels, num_band_rows,
-                          sino_view_stride,
+                          sino_view_stride, row_stride,
                           DET_CHANNEL_RADIUS: tl.constexpr, COEFF_POWER: tl.constexpr,
                           ACCUMULATE: tl.constexpr,
                           BLOCK_P: tl.constexpr, BLOCK_R: tl.constexpr):
@@ -89,7 +99,8 @@ def _parallel_back_kernel(n_p_ptr, centers_ptr, w_p_c_ptr, weight_scale_ptr,
     The argument ``num_band_rows`` is the padded row count.  The kernel masks
     pixel indices beyond ``num_pixels``.  The wrapper removes the padded
     columns.  When ``ACCUMULATE`` is True, the kernel adds its result to the
-    values already in ``out``.
+    values already in ``out``.  In ``sino``, neighboring channels are
+    ``row_stride`` values apart.
     """
     p_offs = tl.program_id(0) * BLOCK_P + tl.arange(0, BLOCK_P)     # (BLOCK_P,)
     r_offs = tl.program_id(1) * BLOCK_R + tl.arange(0, BLOCK_R)     # (BLOCK_R,)
@@ -123,7 +134,7 @@ def _parallel_back_kernel(n_p_ptr, centers_ptr, w_p_c_ptr, weight_scale_ptr,
             n_chan = tl.minimum(tl.maximum(n_tap, 0), num_channels - 1)
             # The views are channel major.  As a result, the row axis is
             # contiguous, and each tile reads memory with unit stride.
-            row_ptr = sino_view_ptr + n_chan.to(tl.int64) * num_band_rows
+            row_ptr = sino_view_ptr + n_chan.to(tl.int64) * row_stride
             vals = tl.load(row_ptr[:, None] + r_offs[None, :], mask=tile_mask,
                            other=0.0)
             acc = acc + w_chan[:, None] * vals
@@ -145,7 +156,7 @@ def _parallel_back_view_batch_triton(sino_batch, pixel_indices,
                                      det_row_radius, vox_slice_radius,
                                      coeff_power=1, slice_start=0,
                                      band_slices=None, plan=None,
-                                     accumulate_into=None):
+                                     accumulate_into=None, kernel_order=None):
     """This function computes the parallel-beam back projection of one batch of
     views with a Triton kernel.  It replaces
     :func:`mbirtorch.parallel_beam._parallel_back_view_batch`.
@@ -153,28 +164,39 @@ def _parallel_back_view_batch_triton(sino_batch, pixel_indices,
     The function has the same signature and returns the same (P, rows) array.
     Each call allocates a new output array, so the caller may add to it in
     place.  The function is never compiled by torch.compile.  The arguments
-    ``slice_start`` and ``band_slices`` must keep their defaults, because the
-    sinogram rows already select the slices.  The function ignores
-    ``det_row_radius``, ``vox_slice_radius``, and ``plan``.
+    ``slice_start`` and ``band_slices`` must keep their defaults if
+    ``kernel_order`` is None, because the sinogram rows then already select the
+    slices.  The function ignores ``det_row_radius``, ``vox_slice_radius``, and
+    ``plan``.
 
     ``accumulate_into`` is None or the output of an earlier call with the same
     pixels and rows.  If it is given, the function adds this batch to it in
     place and returns it.
+
+    ``kernel_order`` is None, or the :class:`mbirtorch.projectors.KernelOrder` in
+    which ``sino_batch`` is stored with all detector rows.  If it is given, the
+    kernel reads ``sino_batch`` without a copy.
     """
     if triton is None:
         raise RuntimeError('the Triton parallel back body was called without '
                            'triton installed; the selection in '
                            'ParallelBeamModel._view_batch_bodies should have '
                            'kept the torch body (see kernel_availability).')
-    assert slice_start == 0 and band_slices is None
+    if kernel_order is None:
+        assert slice_start == 0 and band_slices is None
+        num_band_rows = int(sino_batch.shape[1])
+    else:
+        num_band_rows = kernel_order.num_rows if band_slices is None else int(band_slices)
     # The kernel supports only the powers 1 and 2.
     if coeff_power not in (1, 2):
+        if kernel_order is not None:
+            sino_batch = kernel_order.usual_view(sino_batch)[
+                :, slice_start:slice_start + num_band_rows]
         block = _parallel_back_view_batch(
             sino_batch, pixel_indices, view_params_batch, num_rows, num_cols,
             num_channels, delta_det_channel, det_channel_offset, delta_voxel,
             delta_voxel_row, det_channel_radius, det_row_radius,
-            vox_slice_radius, coeff_power=coeff_power,
-            slice_start=slice_start, band_slices=band_slices, plan=plan)
+            vox_slice_radius, coeff_power=coeff_power, plan=plan)
         return block if accumulate_into is None else accumulate_into.add_(block)
 
     n_p, centers, w_p_c, weight_scale = _parallel_hfan_math(
@@ -182,28 +204,24 @@ def _parallel_back_view_batch_triton(sino_batch, pixel_indices,
         delta_det_channel, det_channel_offset, delta_voxel, delta_voxel_row)
 
     num_views, num_pixels = n_p.shape
-    num_band_rows = int(sino_batch.shape[1])
-    # The kernel is launched with the row count rounded up to a multiple of 16.
-    # Every use of the row count below uses this padded value.
-    launch_rows = padded_kernel_width(num_band_rows)
-    # The views are made channel major, so each tile reads contiguous memory.
-    if launch_rows == num_band_rows:
-        sino_t = sino_batch.permute(0, 2, 1).contiguous()
-    else:
-        # A padded row would read past the last real row.  For this reason, the
-        # copy has the padded row count, with zeros in the extra rows.
-        sino_t = torch.empty(
-            (int(sino_batch.shape[0]), int(sino_batch.shape[2]), launch_rows),
-            dtype=sino_batch.dtype, device=sino_batch.device)
-        sino_t[:, :, :num_band_rows] = sino_batch.permute(0, 2, 1)
-        sino_t[:, :, num_band_rows:] = 0.0
+    if kernel_order is None:
+        kernel_order = _parallel_kernel_order(num_band_rows, num_channels, det_row_radius)
+        sino_batch = kernel_order.stored_copy(sino_batch)
+    # The kernel is launched with a first row and a row count that are multiples of 16.  It
+    # therefore also computes some slices before and after the slices of this call.
+    first_row = kernel_order.first_row + int(slice_start)
+    rows_before = first_row % KERNEL_WIDTH_MULTIPLE
+    launch_rows = padded_kernel_width(rows_before + num_band_rows)
+    sino_t = sino_batch[:, :, first_row - rows_before:]
+    sino_view_stride, row_stride, _ = sino_t.stride()
     contract = [t.contiguous() for t in (n_p, centers)]
     # The reshape converts these arrays to one scalar per view.  It fails if
     # they do not have one value per view.
     contract += [t.reshape(num_views).contiguous()
                  for t in (w_p_c, weight_scale)]
     target = (None if accumulate_into is None else _padded_accumulator(
-        accumulate_into, num_pixels, num_band_rows, launch_rows, sino_batch.device))
+        accumulate_into, num_pixels, num_band_rows, launch_rows, sino_batch.device,
+        first_column=rows_before))
     out = target if target is not None else torch.empty(
         (num_pixels, launch_rows), dtype=_F32, device=sino_batch.device)
 
@@ -215,7 +233,7 @@ def _parallel_back_view_batch_triton(sino_batch, pixel_indices,
     launch_key = ('pback', sino_batch.device.index, int(det_channel_radius),
                   int(coeff_power), target is not None, block_p, block_r,
                   int(num_views), int(num_pixels), int(num_channels),
-                  launch_rows)
+                  launch_rows, row_stride)
     first_launch = launch_key not in _COMPILED_LAUNCH_KEYS
     compile_lock = compile_serialized() if first_launch else contextlib.nullcontext()
     # The kernel runs on the device of the tensors.  The device index is part
@@ -224,7 +242,7 @@ def _parallel_back_view_batch_triton(sino_batch, pixel_indices,
         _parallel_back_kernel[grid](
             *contract, sino_t, out,
             int(num_views), int(num_pixels), int(num_channels), launch_rows,
-            int(num_channels) * launch_rows,
+            sino_view_stride, row_stride,
             DET_CHANNEL_RADIUS=int(det_channel_radius), COEFF_POWER=int(coeff_power),
             ACCUMULATE=target is not None,
             BLOCK_P=block_p, BLOCK_R=block_r,
@@ -233,9 +251,9 @@ def _parallel_back_view_batch_triton(sino_batch, pixel_indices,
     _COMPILED_LAUNCH_KEYS.add(launch_key)
     if target is not None:
         return accumulate_into
-    # The padded columns are removed.  The result is a strided view, and each
+    # The columns of other slices are removed.  The result is a strided view, and each
     # of its rows is contiguous.
-    block = out if launch_rows == num_band_rows else out[:, :num_band_rows]
+    block = out[:, rows_before:rows_before + num_band_rows]
     # An accumulate_into without the layout of a kernel output receives the new result here.
     return block if accumulate_into is None else accumulate_into.add_(block)
 
@@ -244,6 +262,8 @@ def _parallel_back_view_batch_triton(sino_batch, pixel_indices,
 _parallel_back_view_batch_triton._mbirtorch_no_compile = True
 # The projection loop reads this attribute and passes its running sum as accumulate_into.
 _parallel_back_view_batch_triton._adds_into_output = True
+# The projection loop reads this attribute.  The function accepts a sinogram in this order.
+_parallel_back_view_batch_triton._kernel_order = _parallel_kernel_order
 
 
 def _parallel_back_view_batch_cost(num_pixels, band_rows, args):
@@ -296,10 +316,9 @@ def _parallel_forward_kernel(n_p_ptr, centers_ptr, w_p_c_ptr,
         out[v, c, r] += sum over pixels p, channel taps tc of
                         Wchan[v, p, tc] * values[p, r]
 
-    The output is channel major, with shape (Vb, C, R).  The wrapper
-    transposes the output before it returns it.  The argument ``num_cols`` is
-    the padded column count.  The kernel masks pixel indices beyond
-    ``num_pixels``.  The wrapper removes the padded columns.
+    The output is channel major, with shape (Vb, C, R).  The argument ``num_cols``
+    is the padded column count.  The kernel masks pixel indices beyond
+    ``num_pixels``.
     """
     p_offs = tl.program_id(0) * BLOCK_P + tl.arange(0, BLOCK_P)     # (BLOCK_P,)
     r_offs = tl.program_id(1) * BLOCK_R + tl.arange(0, BLOCK_R)     # (BLOCK_R,)
@@ -439,7 +458,8 @@ def _parallel_forward_view_batch_triton(values, pixel_indices,
                                         det_channel_offset, delta_voxel,
                                         delta_voxel_row, det_channel_radius,
                                         det_row_radius, vox_slice_radius,
-                                        slice_start=0, plan=None):
+                                        slice_start=0, plan=None,
+                                        accumulate_into=None, kernel_order=None):
     """This function computes the parallel-beam forward projection of one batch
     of views with a Triton kernel.  It replaces
     :func:`mbirtorch.parallel_beam._parallel_forward_view_batch`.
@@ -449,6 +469,11 @@ def _parallel_forward_view_batch_triton(values, pixel_indices,
     number of detector rows that this call produces.  The argument
     ``slice_start`` must be 0, because each slice maps to one detector row.
     The function ignores ``det_row_radius``, ``vox_slice_radius``, and ``plan``.
+
+    ``accumulate_into`` is None, or the views of this batch in a sinogram that is
+    stored in the :class:`mbirtorch.projectors.KernelOrder` ``kernel_order``.  If it
+    is given, the kernel adds the projection to it in place, and the function
+    returns it.  ``values`` must then have one column for every detector row.
     """
     if triton is None:
         raise RuntimeError('the Triton parallel forward body was called '
@@ -475,6 +500,11 @@ def _parallel_forward_view_batch_triton(values, pixel_indices,
         padded_values[:, :num_value_cols] = values
         padded_values[:, num_value_cols:] = 0.0
         values = padded_values
+    if accumulate_into is not None:
+        # The columns of the kernel are the stored rows.  The stored rows after the last detector
+        # row stay zero, because the extra columns of ``values`` are zero.
+        assert kernel_order.first_row == 0
+        assert tuple(accumulate_into.shape) == (num_views, num_channels, launch_cols)
     if sorted_forward_enabled():
         # In each view, the pixels are sorted by the channel of their center.  The
         # permutation maps each sorted position back to its row of ``values``.
@@ -484,8 +514,10 @@ def _parallel_forward_view_batch_triton(values, pixel_indices,
                     w_p_c.reshape(num_views).contiguous(),
                     weight_scale.reshape(num_views).contiguous()]
         perm = order.to(torch.int32).contiguous()
-        out = torch.zeros((num_views, num_channels, launch_cols), dtype=_F32,
-                          device=values.device)
+        out = accumulate_into
+        if out is None:
+            out = torch.zeros((num_views, num_channels, launch_cols), dtype=_F32,
+                              device=values.device)
         block_p = PARALLEL_SORTED_BLOCK_P
         block_r = max(PARALLEL_SORTED_MIN_R,
                       _tile_size(PARALLEL_SORTED_BLOCK_R, launch_cols,
@@ -510,6 +542,8 @@ def _parallel_forward_view_batch_triton(values, pixel_indices,
                 num_warps=PARALLEL_SORTED_NUM_WARPS,
                 num_stages=PARALLEL_SORTED_NUM_STAGES)
         _COMPILED_LAUNCH_KEYS.add(launch_key)
+        if accumulate_into is not None:
+            return out
         if launch_cols == num_value_cols:
             return out.permute(0, 2, 1)
         return out[:, :, :num_value_cols].permute(0, 2, 1)
@@ -519,10 +553,12 @@ def _parallel_forward_view_batch_triton(values, pixel_indices,
     # they do not have one value per view.
     contract += [t.reshape(num_views).contiguous()
                  for t in (w_p_c, weight_scale)]
-    # The output is channel major.  It starts at zero, because the atomic adds
-    # accumulate into it.  The return statement transposes each view.
-    out = torch.zeros((num_views, num_channels, launch_cols), dtype=_F32,
-                      device=values.device)
+    # The output is channel major.  A new output starts at zero, because the atomic adds
+    # accumulate into it.
+    out = accumulate_into
+    if out is None:
+        out = torch.zeros((num_views, num_channels, launch_cols), dtype=_F32,
+                          device=values.device)
 
     block_p = _tile_size(PARALLEL_FWD_BLOCK_P, num_pixels,
                          PARALLEL_FWD_MIN_TILE)
@@ -546,6 +582,8 @@ def _parallel_forward_view_batch_triton(values, pixel_indices,
             num_warps=PARALLEL_FWD_NUM_WARPS,
             num_stages=PARALLEL_FWD_NUM_STAGES)
     _COMPILED_LAUNCH_KEYS.add(launch_key)
+    if accumulate_into is not None:
+        return out
     if launch_cols == num_value_cols:
         return out.permute(0, 2, 1)
     # The extra columns are removed before the transpose.
@@ -554,6 +592,8 @@ def _parallel_forward_view_batch_triton(values, pixel_indices,
 
 # The function maybe_compile reads this attribute and does not compile this function.
 _parallel_forward_view_batch_triton._mbirtorch_no_compile = True
+# The projection loop reads this attribute.  The function can add into a sinogram in this order.
+_parallel_forward_view_batch_triton._kernel_order = _parallel_kernel_order
 
 
 def _parallel_forward_view_batch_cost(num_pixels, num_value_cols, args):

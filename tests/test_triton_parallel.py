@@ -46,7 +46,8 @@ from mbirtorch.triton_parallel import (PARALLEL_BACK_BLOCK_P,
                                        PARALLEL_SORTED_VIEW_CHUNK,
                                        PARALLEL_SORTED_WINDOW,
                                        _parallel_back_view_batch_triton,
-                                       _parallel_forward_view_batch_triton)
+                                       _parallel_forward_view_batch_triton,
+                                       _parallel_kernel_order)
 
 requires_cuda = pytest.mark.skipif(
     not torch.cuda.is_available(),
@@ -334,6 +335,47 @@ def test_parallel_kernels_span_several_row_chunks():
           f"back rel_max = {back_rel:.2e}, forward rel_max = {fwd_rel:.2e}")
     assert back_rel <= 1e-5
     assert fwd_rel <= 1e-5
+
+
+# ── a sinogram in the order of the kernels ───────────────────────
+@requires_cuda
+@pytest.mark.parametrize("row_start,num_rows", [(0, None), (3, 6), (20, 21), (40, 1)])
+def test_parallel_back_kernel_selects_rows_of_a_stored_sinogram(row_start, num_rows):
+    # The kernel starts at a multiple of 16 rows, so it also computes other slices.  The result
+    # must not contain them.
+    model = _parallel_model(shape=(3, 41, 7))
+    sinogram, pixel_indices, view_params, args = _body_inputs(model)
+    kernel_order = _parallel_kernel_order(41, 7, det_row_radius=0)
+    stored = kernel_order.stored_copy(sinogram)
+    rows = slice(row_start, None if num_rows is None else row_start + num_rows)
+    expected = _parallel_back_view_batch_triton(sinogram[:, rows], pixel_indices, view_params,
+                                                **args)
+    args.update(slice_start=row_start, band_slices=num_rows, kernel_order=kernel_order)
+    out = _parallel_back_view_batch_triton(stored, pixel_indices, view_params, **args)
+    assert torch.equal(out, expected)
+    # A second call adds into the memory of the first result.
+    again = _parallel_back_view_batch_triton(stored, pixel_indices, view_params,
+                                             accumulate_into=out, **args)
+    assert again.data_ptr() == out.data_ptr()
+    assert torch.equal(again, 2 * expected)
+
+
+@requires_cuda
+@pytest.mark.parametrize("sorted_forward", ["0", "1"])
+def test_parallel_forward_kernels_add_into_a_stored_sinogram(sorted_forward, monkeypatch):
+    monkeypatch.setenv("MBIRTORCH_SORTED_FORWARD", sorted_forward)
+    model = _parallel_model(shape=(3, 41, 7))
+    _, pixel_indices, view_params, args = _body_inputs(model)
+    values = _voxel_values(model, pixel_indices)
+    kernel_order = _parallel_kernel_order(41, 7, det_row_radius=0)
+    expected = _parallel_forward_view_batch_triton(values, pixel_indices, view_params, **args)
+    stored = kernel_order.zeros(3, values.device)
+    for _ in range(2):
+        _parallel_forward_view_batch_triton(values, pixel_indices, view_params,
+                                            accumulate_into=stored, kernel_order=kernel_order,
+                                            **args)
+    assert _rel_max(kernel_order.usual_view(stored), 2 * expected) <= 1e-5
+    assert not any(rows.any() for rows in kernel_order.rows_of_zeros(stored))
 
 
 # ── the sorted-contraction forward route ─────────────────────────

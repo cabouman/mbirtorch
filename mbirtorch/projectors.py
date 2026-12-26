@@ -490,7 +490,7 @@ class Projectors:
             coeff_power (int): The value 1, or the value 2 for the Hessian diagonal.
             slice_start (int) / band_slices (int or None): The first slice and the number of
                 slices to compute.  Geometries such as cone beam use these arguments.  For
-                other geometries they must keep their default values.
+                other geometries they must keep their default values if ``kernel_order`` is None.
             dev_index (int): The index of the compiled copy of the projection function to use.
             plan: This argument is not used.
             kernel_order (KernelOrder, optional): The order in which ``local_sino`` is stored.  If
@@ -504,7 +504,12 @@ class Projectors:
         v0, v1 = view_range
         args = m._view_batch_args()
         back_body = self._back_body_per_dev[dev_index]
-        num_local_rows = local_sino.shape[1] if kernel_order is None else kernel_order.num_rows
+        if kernel_order is None:
+            num_local_rows = local_sino.shape[1]
+        elif m.rows_track_slices and band_slices is not None:
+            num_local_rows = band_slices
+        else:
+            num_local_rows = kernel_order.num_rows
         vb_size = self._effective_view_batch(back_body, pixel_indices.shape[0],
                                              num_local_rows, args)
         view_params = self._view_params_per_dev[dev_index]

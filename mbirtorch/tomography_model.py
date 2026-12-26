@@ -810,8 +810,9 @@ class TomographyModel(ParameterHandler):
                     s1 - s0, sp.n_devices, num_pixels, fixed_band)
                 owner_parts = []
                 for (l0, l1) in self._balanced_slice_bounds(s1 - s0, band_len):
-                    # A device that holds no views is skipped.
-                    if aligned:
+                    # A device that holds no views is skipped.  In the order of the kernels, the
+                    # kernel selects the detector rows itself.
+                    if aligned and kernel_order is None:
                         partials = _sharding.run_per_device(
                             sp.devices,
                             lambda i, d: (
