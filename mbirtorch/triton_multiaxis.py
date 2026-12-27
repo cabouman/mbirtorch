@@ -303,7 +303,8 @@ def _multiaxis_back_view_batch_triton(sino_batch, pixel_indices,
     # The kernel runs on the device of the input tensors.
     with torch.cuda.device(sino_batch.device), compile_lock:
         for first_slice, num_programs, sizes in _back_slice_ranges(
-                launch_band, MULTIAXIS_BACK_NUM_WARPS, MULTIAXIS_BACK_MAX_GROUPS):
+                launch_band, num_pixels, det_channel_radius, det_row_radius,
+                MULTIAXIS_BACK_NUM_WARPS, MULTIAXIS_BACK_MAX_GROUPS):
             _multiaxis_back_kernel[-(-num_pixels // sizes['BLOCK_P']), num_programs](
                 *contract, sino_t, out,
                 int(num_views), int(num_pixels), int(num_channels),

@@ -67,7 +67,7 @@ import pytest
 import torch
 
 import mbirtorch
-from mbirtorch import kernel_availability
+from mbirtorch import kernel_availability, triton_cone
 from mbirtorch._utils import padded_kernel_width
 from mbirtorch.multiaxis_parallel import (_multiaxis_back_view_batch,
                                           _multiaxis_forward_view_batch,
@@ -301,9 +301,12 @@ def test_multiaxis_back_kernel_pixel_padding(num_pixels):
 
 
 @requires_cuda
+@pytest.mark.parametrize("small_launch_voxels", [0, triton_cone.BACK_SMALL_LAUNCH_VOXELS])
 @pytest.mark.parametrize("num_rows", [10, 40, 70, 150, 300, 600, 1000])
-def test_multiaxis_back_kernel_number_of_slices(num_rows):
-    # The sizes of the programs and the number of launches depend on the number of slices.
+def test_multiaxis_back_kernel_number_of_slices(num_rows, small_launch_voxels, monkeypatch):
+    # The sizes of the programs and the number of launches depend on the number of slices.  If
+    # small_launch_voxels is 0, this small problem runs the programs of a large launch.
+    monkeypatch.setattr(triton_cone, 'BACK_SMALL_LAUNCH_VOXELS', small_launch_voxels)
     model = _ma_model(shape=(3, num_rows, 12))
     sinogram, pixel_indices, view_params, args = _body_inputs(model)
     reference = _multiaxis_back_view_batch(sinogram, pixel_indices, view_params, **args)

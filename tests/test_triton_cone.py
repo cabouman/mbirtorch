@@ -35,9 +35,11 @@ import mbirtorch
 from mbirtorch import triton_cone
 from mbirtorch._utils import padded_kernel_width
 from mbirtorch.cone_beam import _cone_back_view_batch, _cone_forward_view_batch
-from mbirtorch.triton_cone import (CONE_FWD_BLOCK_P, CONE_FWD_BLOCK_R, CONE_FWD_MIN_TILE,
-                                   CONE_FWD_NUM_WARPS, HIP_THREAD_LIMIT, _back_slice_ranges,
-                                   _cone_back_view_batch_triton,
+from mbirtorch.triton_cone import (BACK_MAX_LOADS, BACK_SMALL_LAUNCH_MAX_GROUPS,
+                                   BACK_SMALL_LAUNCH_VOXELS, CONE_FWD_BLOCK_P, CONE_FWD_BLOCK_R,
+                                   CONE_FWD_MIN_TILE, CONE_FWD_NUM_WARPS,
+                                   HIP_THREAD_LIMIT,
+                                   _back_slice_ranges, _cone_back_view_batch_triton,
                                    _cone_forward_view_batch_triton, _forward_grid,
                                    _forward_num_warps, _tile_size)
 
@@ -235,9 +237,12 @@ def test_cone_back_kernel_pixel_padding(num_pixels):
 
 
 @requires_cuda
+@pytest.mark.parametrize("small_launch_voxels", [0, BACK_SMALL_LAUNCH_VOXELS])
 @pytest.mark.parametrize("num_slices", [10, 40, 70, 150, 300, 600, 1000])
-def test_cone_back_kernel_number_of_slices(num_slices):
-    # The sizes of the programs and the number of launches depend on the number of slices.
+def test_cone_back_kernel_number_of_slices(num_slices, small_launch_voxels, monkeypatch):
+    # The sizes of the programs and the number of launches depend on the number of slices.  If
+    # small_launch_voxels is 0, this small problem runs the programs of a large launch.
+    monkeypatch.setattr(triton_cone, 'BACK_SMALL_LAUNCH_VOXELS', small_launch_voxels)
     model = _cone_model(shape=(3, num_slices, 12))
     sinogram, pixel_indices, view_params, args = _body_inputs(model)
     reference = _cone_back_view_batch(sinogram, pixel_indices, view_params, **args)
@@ -264,18 +269,28 @@ def _use_fake_gpu(monkeypatch, **properties):
 
 @pytest.mark.parametrize("threads_per_warp", [32, 64])
 @pytest.mark.parametrize("max_groups", [8, 16])
-def test_back_slice_ranges(threads_per_warp, max_groups, monkeypatch):
+@pytest.mark.parametrize("radii", [(1, 1), (1, 2), (2, 2), (5, 5)])
+@pytest.mark.parametrize("num_pixels", [1, 10 ** 6])
+def test_back_slice_ranges(threads_per_warp, max_groups, radii, num_pixels, monkeypatch):
     # The back kernels compute every slice in exactly one launch.
     _use_fake_gpu(monkeypatch, warp_size=threads_per_warp)
+    num_taps = (2 * radii[0] + 1) * (2 * radii[1] + 1)
     for num_slices in range(16, 2049, 16):
+        ranges = _back_slice_ranges(num_slices, num_pixels, *radii, 4, max_groups)
         end = 0
-        for first_slice, num_programs, sizes in _back_slice_ranges(num_slices, 4, max_groups):
+        for first_slice, num_programs, sizes in ranges:
             assert first_slice == end
             program_slices = sizes['GROUPS'] * sizes['GROUP_SLICES']
             end += num_programs * program_slices
             # Every thread of the 4 warps has its own pixel or slice.
             assert sizes['BLOCK_P'] * sizes['GROUP_SLICES'] == 4 * threads_per_warp
-        assert num_slices <= end <= num_slices + program_slices / 4
+            assert sizes['GROUPS'] == 1 or sizes['GROUPS'] * num_taps <= max(BACK_MAX_LOADS,
+                                                                             9 * max_groups)
+        if num_pixels == 1:
+            assert len(ranges) == 1 and sizes['GROUPS'] <= BACK_SMALL_LAUNCH_MAX_GROUPS
+            assert num_slices <= end < num_slices + program_slices
+        else:
+            assert num_slices <= end <= num_slices + program_slices / 4
 
 
 @pytest.mark.parametrize("threads_per_warp", [32, 64])
