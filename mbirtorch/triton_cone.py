@@ -462,13 +462,15 @@ def _use_add_assembly():
     return _is_mi200()
 
 
-def _forward_tile_size(cap, extent, min_tile):
-    """This function returns the tile size of a forward kernel for an axis of length ``extent``.
+def _forward_num_warps(cap, num_values):
+    """This function returns the number of warps of a forward kernel, which is at most ``cap``.
 
-    With the assembly instruction, the tile size is always ``cap``.  A smaller tile can have fewer
-    values than a program has threads.  Several threads would then add the same value.
+    ``num_values`` is the number of values that a program computes at once.  A program does not get
+    more threads than this number.  With the assembly instruction, the additional threads would add
+    some values twice.
     """
-    return int(cap) if _use_add_assembly() else _tile_size(cap, extent, min_tile)
+    threads_per_warp = triton.runtime.driver.active.get_current_target().warp_size
+    return min(int(cap), int(num_values) // threads_per_warp)
 
 
 @_jit
@@ -478,7 +480,7 @@ def _atomic_add(pointers, values, mask, ADD_ASSEMBLY: tl.constexpr):
     Several Triton programs can add to the same number at the same time.  If ``ADD_ASSEMBLY`` is
     True, the function uses an instruction of AMD GPUs that Triton does not use.  This instruction
     needs an array in the GPU's own memory, where PyTorch stores its tensors.  It also needs at
-    least as many values as the program has threads (see ``_forward_tile_size``).
+    least as many values as the program has threads (see ``_forward_num_warps``).
     """
     if ADD_ASSEMBLY:
         # The first two lines turn off the threads whose mask is False.  The last line turns
@@ -664,8 +666,8 @@ def _cone_forward_view_batch_triton(values, pixel_indices, view_params_batch,
     out_view_stride, row_stride, _ = out.stride()
     check_int32_indices(num_views, num_pixels, out_view_stride)
 
-    block_p = _forward_tile_size(CONE_FWD_BLOCK_P, num_pixels, CONE_FWD_MIN_TILE)
-    block_r = _forward_tile_size(CONE_FWD_BLOCK_R, launch_rows, CONE_FWD_MIN_TILE)
+    block_p = _tile_size(CONE_FWD_BLOCK_P, num_pixels, CONE_FWD_MIN_TILE)
+    block_r = _tile_size(CONE_FWD_BLOCK_R, launch_rows, CONE_FWD_MIN_TILE)
     grid = (-(-num_pixels // block_p) * CONE_FWD_VIEW_GROUP,
             -(-num_views // CONE_FWD_VIEW_GROUP))
     inv_sdd = (0.0 if math.isinf(float(source_detector_dist))
@@ -693,7 +695,8 @@ def _cone_forward_view_batch_triton(values, pixel_indices, view_params_batch,
             DET_CHANNEL_RADIUS=int(det_channel_radius), VOX_SLICE_RADIUS=slice_radius,
             VIEW_GROUP=CONE_FWD_VIEW_GROUP, BLOCK_P=block_p, BLOCK_R=block_r,
             ADD_ASSEMBLY=_use_add_assembly(),
-            num_warps=CONE_FWD_NUM_WARPS, num_stages=CONE_FWD_NUM_STAGES)
+            num_warps=_forward_num_warps(CONE_FWD_NUM_WARPS, block_p * block_r),
+            num_stages=CONE_FWD_NUM_STAGES)
     _COMPILED_LAUNCH_KEYS.add(launch_key)
     if accumulate_into is not None:
         if launch_rows > int(num_rows_r):

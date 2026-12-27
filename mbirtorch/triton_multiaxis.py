@@ -24,8 +24,8 @@ from .projectors import compile_serialized
 # The Triton helper functions come from the cone-beam module.  All kernels share
 # _COMPILED_LAUNCH_KEYS, and each key starts with the name of its kernel.
 from .triton_cone import (_COMPILED_LAUNCH_KEYS, _atomic_add, _back_slice_ranges,
-                          _cone_kernel_order, _forward_tile_size, _jit, _padded_accumulator,
-                          _tap_range, _tl_abs, _tl_floor, _use_add_assembly, tl, triton)
+                          _cone_kernel_order, _forward_num_warps, _jit, _padded_accumulator,
+                          _tap_range, _tile_size, _tl_abs, _tl_floor, _use_add_assembly, tl, triton)
 
 _F32 = torch.float32
 
@@ -555,8 +555,8 @@ def _multiaxis_forward_view_batch_triton(values, pixel_indices,
     out_view_stride, row_stride, _ = out.stride()
     check_int32_indices(num_views, num_pixels, out_view_stride)
 
-    block_p = _forward_tile_size(MULTIAXIS_FWD_BLOCK_P, num_pixels, MULTIAXIS_FWD_MIN_TILE)
-    block_r = _forward_tile_size(MULTIAXIS_FWD_BLOCK_R, launch_rows, MULTIAXIS_FWD_MIN_TILE)
+    block_p = _tile_size(MULTIAXIS_FWD_BLOCK_P, num_pixels, MULTIAXIS_FWD_MIN_TILE)
+    block_r = _tile_size(MULTIAXIS_FWD_BLOCK_R, launch_rows, MULTIAXIS_FWD_MIN_TILE)
     grid = (-(-num_pixels // block_p) * MULTIAXIS_FWD_VIEW_GROUP,
             -(-num_views // MULTIAXIS_FWD_VIEW_GROUP))
     # The columns of ``values`` past the last slice of the volume are padding.
@@ -581,7 +581,7 @@ def _multiaxis_forward_view_batch_triton(values, pixel_indices,
             DET_CHANNEL_RADIUS=int(det_channel_radius), SLICE_RADIUS=slice_radius,
             VIEW_GROUP=MULTIAXIS_FWD_VIEW_GROUP, BLOCK_P=block_p, BLOCK_R=block_r,
             ADD_ASSEMBLY=_use_add_assembly(),
-            num_warps=MULTIAXIS_FWD_NUM_WARPS,
+            num_warps=_forward_num_warps(MULTIAXIS_FWD_NUM_WARPS, block_p * block_r),
             num_stages=MULTIAXIS_FWD_NUM_STAGES)
     _COMPILED_LAUNCH_KEYS.add(launch_key)
     if accumulate_into is not None:
