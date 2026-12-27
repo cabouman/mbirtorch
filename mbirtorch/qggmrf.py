@@ -343,15 +343,20 @@ def qggmrf_edge_term(delta, pixel_indices, recon_shape, qggmrf_params, first_sli
     num_rows, num_cols = recon_shape[0], recon_shape[1]
     row_index = pixel_indices // num_cols
     col_index = pixel_indices % num_cols
+    # torch.compile computes the product of a float and a Boolean array in float64.  MPS has no
+    # float64, so torch prints a warning there.  The conversions to this data type prevent it.
+    dtype = delta.dtype
     # Neighbor weight order is [row+1, row-1, col+1, col-1, slice+1, slice-1].
-    edge_b = (b[0] * (row_index == num_rows - 1) + b[1] * (row_index == 0)
-              + b[2] * (col_index == num_cols - 1) + b[3] * (col_index == 0))
+    edge_b = (b[0] * (row_index == num_rows - 1).to(dtype) + b[1] * (row_index == 0).to(dtype)
+              + b[2] * (col_index == num_cols - 1).to(dtype)
+              + b[3] * (col_index == 0).to(dtype))
     # The weights of the missing slice neighbors are added in the first and last slices.
     num_slices = delta.shape[-1]
     slice_index = torch.arange(num_slices, device=delta.device)
-    slice_b = ((b[5] if first_slice_is_edge else 0.0) * (slice_index == 0)
-               + (b[4] if last_slice_is_edge else 0.0) * (slice_index == num_slices - 1))
-    weight = edge_b.to(delta.dtype)[:, None] + slice_b.to(delta.dtype)[None, :]
+    slice_b = ((b[5] if first_slice_is_edge else 0.0) * (slice_index == 0).to(dtype)
+               + (b[4] if last_slice_is_edge else 0.0)
+               * (slice_index == num_slices - 1).to(dtype))
+    weight = edge_b[:, None] + slice_b[None, :]
     total = _sum_last_two_axes(weight * delta * delta)
     zero = torch.zeros((), dtype=delta.dtype, device=delta.device)
     return get_2_b_tilde(zero, 1.0, qggmrf_params).to(total.dtype) * total
