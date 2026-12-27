@@ -24,8 +24,8 @@ from .projectors import compile_serialized
 # The Triton helper functions come from the cone-beam module.  All kernels share
 # _COMPILED_LAUNCH_KEYS, and each key starts with the name of its kernel.
 from .triton_cone import (_COMPILED_LAUNCH_KEYS, _atomic_add, _back_slice_ranges,
-                          _cone_kernel_order, _forward_tile_size, _jit, _padded_accumulator,
-                          _tap_range, _tl_abs, _tl_floor, _use_add_assembly, tl, triton)
+                          _cone_kernel_order, _forward_num_warps, _jit, _padded_accumulator,
+                          _tap_range, _tile_size, _tl_abs, _tl_floor, _use_add_assembly, tl, triton)
 
 _F32 = torch.float32
 
@@ -167,6 +167,7 @@ def _multiaxis_back_kernel(n_p_ptr, centers_ptr, m0_ptr,
         m_dist = m - m_center
         center_row = m_center.to(tl.int32)
         sino_view_ptr = sino_ptr + v * sino_view_stride
+        center_chan = tl.minimum(tl.maximum(centers, 0), num_channels - 1)
 
         for tr in _tap_range(-DET_ROW_RADIUS, DET_ROW_RADIUS + 1):
             # In the vertical trapezoid rule, the footprint sets the width, and l_max_r caps it.
@@ -180,7 +181,7 @@ def _multiaxis_back_kernel(n_p_ptr, centers_ptr, m0_ptr,
 
             row_vals = tl.zeros((GROUPS, BLOCK_P, GROUP_SLICES), dtype=tl.float32)
             for tc in _tap_range(0, 2 * DET_CHANNEL_RADIUS + 1):
-                # A tap outside the detector gets weight zero, and its index is then clamped.
+                # A tap outside the detector gets weight zero.
                 n_tap = centers + (tc - DET_CHANNEL_RADIUS)
                 w_chan = tl.maximum((w_p_c + 1.0) / 2.0
                                     - _tl_abs(n_p - n_tap.to(tl.float32)), 0.0)
@@ -189,10 +190,12 @@ def _multiaxis_back_kernel(n_p_ptr, centers_ptr, m0_ptr,
                                   w_chan, 0.0)
                 if COEFF_POWER == 2:
                     w_chan = w_chan * w_chan
-                n_chan = tl.minimum(tl.maximum(n_tap, 0), num_channels - 1)
+                # A tap with weight zero reads the center channel again.  Its values are usually
+                # in the cache, so this load is faster than a load of another channel.
+                n_chan = tl.where(w_chan > 0.0, n_tap, center_chan)
                 # The sinogram views are in channel-major order, so the row axis is contiguous.
                 chan_ptr = sino_view_ptr + n_chan * row_stride
-                # The clamps keep every address inside the sinogram, so this load needs no mask.
+                # Every address is inside the sinogram, so this load needs no mask.
                 vals = tl.load((chan_ptr[None, :, None] + center_row) + (FIRST_ROW + tr))
                 row_vals = row_vals + w_chan[None, :, None] * vals
             acc = acc + w_row * row_vals
@@ -552,8 +555,8 @@ def _multiaxis_forward_view_batch_triton(values, pixel_indices,
     out_view_stride, row_stride, _ = out.stride()
     check_int32_indices(num_views, num_pixels, out_view_stride)
 
-    block_p = _forward_tile_size(MULTIAXIS_FWD_BLOCK_P, num_pixels, MULTIAXIS_FWD_MIN_TILE)
-    block_r = _forward_tile_size(MULTIAXIS_FWD_BLOCK_R, launch_rows, MULTIAXIS_FWD_MIN_TILE)
+    block_p = _tile_size(MULTIAXIS_FWD_BLOCK_P, num_pixels, MULTIAXIS_FWD_MIN_TILE)
+    block_r = _tile_size(MULTIAXIS_FWD_BLOCK_R, launch_rows, MULTIAXIS_FWD_MIN_TILE)
     grid = (-(-num_pixels // block_p) * MULTIAXIS_FWD_VIEW_GROUP,
             -(-num_views // MULTIAXIS_FWD_VIEW_GROUP))
     # The columns of ``values`` past the last slice of the volume are padding.
@@ -578,7 +581,7 @@ def _multiaxis_forward_view_batch_triton(values, pixel_indices,
             DET_CHANNEL_RADIUS=int(det_channel_radius), SLICE_RADIUS=slice_radius,
             VIEW_GROUP=MULTIAXIS_FWD_VIEW_GROUP, BLOCK_P=block_p, BLOCK_R=block_r,
             ADD_ASSEMBLY=_use_add_assembly(),
-            num_warps=MULTIAXIS_FWD_NUM_WARPS,
+            num_warps=_forward_num_warps(MULTIAXIS_FWD_NUM_WARPS, block_p * block_r),
             num_stages=MULTIAXIS_FWD_NUM_STAGES)
     _COMPILED_LAUNCH_KEYS.add(launch_key)
     if accumulate_into is not None:

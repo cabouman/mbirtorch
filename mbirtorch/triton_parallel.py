@@ -5,9 +5,9 @@ Each kernel projects one batch of views.  Each wrapper function here has the sam
 the torch function it replaces.  The torch functions are
 :func:`mbirtorch.parallel_beam._parallel_back_view_batch` and
 :func:`mbirtorch.parallel_beam._parallel_forward_view_batch`.  In parallel beam, detector row r
-is recon slice r.  The forward kernel adds its results with atomic operations.  For this reason,
-its results agree with the torch results to float rounding, but not bit for bit.  The module
-can be imported when triton is not installed.
+is recon slice r.  The forward kernels compute the same sums as the torch function in another
+order.  For this reason, their results agree with the torch results to float rounding, but not bit
+for bit.  The module can be imported when triton is not installed.
 """
 
 import contextlib
@@ -42,20 +42,21 @@ PARALLEL_FWD_NUM_STAGES = 1
 PARALLEL_FWD_MIN_TILE = 8
 PARALLEL_FWD_VIEW_CHUNK = 128
 
-# These constants are for the forward kernel that sorts the pixels by channel.
-# The tile sizes and the warp count were measured on an H100 on 2026-11-27, under Triton 3.8
-# and Triton 3.9.  Triton 3.9 made the earlier choice (BLOCK_P 32, BLOCK_R 128, 8 warps) about
-# twice as slow: 88 ms under Triton 3.8 and 180 ms under Triton 3.9 for a 512x448x384 forward
-# projection.  This choice takes 58 ms and 60 ms.  BLOCK_P stays at least 16, because it is one
-# dimension of the tl.dot product.
-PARALLEL_SORTED_BLOCK_P = 16
-PARALLEL_SORTED_WINDOW = 16
-PARALLEL_SORTED_BLOCK_R = 64
-PARALLEL_SORTED_NUM_WARPS = 2
+# These constants are for the forward kernel that sorts the pixels by channel.  One program
+# computes BLOCK_C channels and BLOCK_R rows of one view.  The sizes were measured on an H100 and on
+# an AMD MI210 on 2026-12-27.
+PARALLEL_SORTED_BLOCK_C = 16
+PARALLEL_SORTED_BLOCK_R = 256
+PARALLEL_SORTED_NUM_WARPS = 1
 PARALLEL_SORTED_NUM_STAGES = 1
-# tl.dot needs every dimension to be at least 16.
+# This is the smallest number of rows of one program.
 PARALLEL_SORTED_MIN_R = 16
-PARALLEL_SORTED_VIEW_CHUNK = 16
+# This dictionary gives the number of pixels that a program reads at once, for each number of rows of
+# a program.  With few rows, one pixel at a time would give the threads too little work.
+PARALLEL_SORTED_BLOCK_P = {16: 16, 32: 16, 64: 16, 128: 8, 256: 1}
+# Successive programs compute the same channels in this number of neighboring views.  They read many
+# of the same voxels at about the same time, so the L2 cache can serve them.
+PARALLEL_SORTED_VIEW_GROUP = 8
 
 
 def sorted_forward_enabled():
@@ -359,97 +360,108 @@ def _parallel_forward_kernel(n_p_ptr, centers_ptr, w_p_c_ptr,
 
 
 @_jit
-def _parallel_forward_sorted_kernel(n_p_ptr, centers_ptr, w_p_c_ptr,
-                                    weight_scale_ptr, values_ptr, perm_ptr,
-                                    out_ptr, num_views, num_pixels,
-                                    num_channels, num_cols, out_view_stride,
-                                    VIEW_CHUNK: tl.constexpr,
-                                    WINDOW: tl.constexpr,
-                                    DET_CHANNEL_RADIUS: tl.constexpr,
-                                    BLOCK_P: tl.constexpr,
-                                    BLOCK_R: tl.constexpr):
-    """This function is the Triton forward projection kernel that sorts the
-    pixels by channel.  It runs one program for each triple (pixel block,
-    column block, view block).  In each view, the pixels are sorted by the
-    channel of their center.
+def _add_to_channels(sums, vals, distances, w_p_c, DET_CHANNEL_RADIUS: tl.constexpr):
+    """This function adds the voxels of several pixels to the sums of neighboring channels.
 
-    The kernel computes each tile as a small dense matrix product,
-    transpose(W) @ values.  Here W holds the (BLOCK_P, WINDOW) trapezoid
-    weights of the tile.  The product uses full float32 precision.  If the
-    channels of a tile span more than WINDOW channels, the kernel loops over
-    the taps for that tile instead.
+    ``sums`` is a tuple with one tensor for each channel from ``center - DET_CHANNEL_RADIUS`` to
+    ``center + DET_CHANNEL_RADIUS``.  ``vals`` has the shape (pixels, rows).  ``distances`` holds
+    the position of each pixel minus ``center``.  The function returns the new tuple.
     """
-    p_offs = tl.program_id(0) * BLOCK_P + tl.arange(0, BLOCK_P)
-    r_offs = tl.program_id(1) * BLOCK_R + tl.arange(0, BLOCK_R)
-    v0 = tl.program_id(2) * VIEW_CHUNK
-    p_mask = p_offs < num_pixels
+    clip = tl.minimum(w_p_c, 1.0)
+    new_sums = ()
+    for tc in _tap_range(0, 2 * DET_CHANNEL_RADIUS + 1):
+        # The weights use the same trapezoid formula as the back projection.
+        w_chan = tl.maximum((w_p_c + 1.0) / 2.0
+                            - _tl_abs(distances - (tc - DET_CHANNEL_RADIUS)), 0.0)
+        new_sums = new_sums + (sums[tc]
+                               + tl.sum(tl.minimum(w_chan, clip)[:, None] * vals, axis=0),)
+    return new_sums
+
+
+@_jit
+def _parallel_forward_sorted_kernel(n_p_ptr, w_p_c_ptr, weight_scale_ptr, order_ptr, first_ptr,
+                                    values_ptr, out_ptr, num_views, num_pixels, num_channels,
+                                    num_cols,
+                                    DET_CHANNEL_RADIUS: tl.constexpr, VIEW_GROUP: tl.constexpr,
+                                    BLOCK_C: tl.constexpr, BLOCK_R: tl.constexpr,
+                                    BLOCK_P: tl.constexpr, ADD: tl.constexpr):
+    """This function is the Triton forward projection kernel that sorts the pixels by channel.
+
+    One program computes ``BLOCK_R`` rows of ``BLOCK_C`` neighboring channels in one view.  No
+    other program writes these values, so the kernel needs no atomic additions.  The program goes
+    through the pixels in the order of the channel of their center, and it reads ``BLOCK_P`` pixels
+    at once.  It writes a channel after the last pixel that projects to this channel.
+
+    If ``ADD`` is True, the kernel adds the projection to the values in the output.  Otherwise, it
+    replaces these values, so the output needs no zeros.
+
+    ``order_ptr`` and ``first_ptr`` point to the two arrays from :func:`_pixels_by_channel`.  The
+    output is channel major, with shape (Vb, C, R).  The argument ``num_cols`` is the padded column
+    count.
+    """
+    view = tl.program_id(1) * VIEW_GROUP + tl.program_id(0) % VIEW_GROUP
+    first_channel = tl.program_id(0) // VIEW_GROUP * BLOCK_C
+    end_channel = tl.minimum(first_channel + BLOCK_C, num_channels)
+    first_center = first_channel - DET_CHANNEL_RADIUS
+    # The last group can have fewer views.  The loop of its other programs is empty.
+    end_center = tl.where(view < num_views, end_channel + DET_CHANNEL_RADIUS, first_center)
+    v = tl.minimum(view, num_views - 1).to(tl.int64)
+    r_offs = tl.program_id(2) * BLOCK_R + tl.arange(0, BLOCK_R)
     r_mask = r_offs < num_cols
-    tile_mask = p_mask[:, None] & r_mask[None, :]
 
-    for dv in range(VIEW_CHUNK):
-        v = v0 + dv
-        v_ok = v < num_views
-        # The clamp keeps every address in bounds in the last view block.  The
-        # store masks include v_ok, so an iteration past the last view writes nothing.
-        v_safe = tl.minimum(v, num_views - 1)
-        pix_base = v_safe.to(tl.int64) * num_pixels + p_offs
-        n_p = tl.load(n_p_ptr + pix_base, mask=p_mask, other=0.0)
-        centers = tl.load(centers_ptr + pix_base, mask=p_mask, other=0)
-        w_p_c = tl.load(w_p_c_ptr + v_safe)
-        weight_scale = tl.load(weight_scale_ptr + v_safe)
-        clip = tl.minimum(w_p_c, 1.0)
-        out_view_ptr = out_ptr + v_safe.to(tl.int64) * out_view_stride
-        row_idx = tl.load(perm_ptr + pix_base, mask=p_mask, other=0)
-        vals = tl.load(values_ptr + row_idx.to(tl.int64)[:, None] * num_cols
-                       + r_offs[None, :], mask=tile_mask, other=0.0)
+    n_p_view_ptr = n_p_ptr + v * num_pixels
+    order_view_ptr = order_ptr + v * num_pixels
+    # Entry c of this array is the position of the first pixel whose center is at least channel c.
+    first_view_ptr = (first_ptr + v * (num_channels + 2 * DET_CHANNEL_RADIUS + 1)
+                      + DET_CHANNEL_RADIUS)
+    out_view_ptr = out_ptr + v * num_channels * num_cols
+    # These are scalars for each view.
+    w_p_c = tl.load(w_p_c_ptr + v)
+    weight_scale = tl.load(weight_scale_ptr + v)
 
-        big = 2147483647
-        c_lo = tl.min(tl.where(p_mask, centers, big)) - DET_CHANNEL_RADIUS
-        c_hi = tl.max(tl.where(p_mask, centers, -big)) + DET_CHANNEL_RADIUS
-        span = c_hi - c_lo + 1
-        if span <= WINDOW:
-            # The window weights use the same trapezoid formula at every channel of
-            # the window.  Channels outside the taps get weights of exactly zero.
-            j = tl.arange(0, WINDOW)
-            c = c_lo + j
-            w = tl.maximum(
-                (w_p_c + 1.0) / 2.0
-                - _tl_abs(n_p[:, None] - c.to(tl.float32)[None, :]), 0.0)
-            w = tl.minimum(w, clip) * weight_scale
-            w = tl.where(((c >= 0) & (c < num_channels))[None, :], w, 0.0)
-            w = tl.where(p_mask[:, None], w, 0.0)
-            out_window = tl.dot(tl.trans(w), vals,
-                                input_precision="ieee")
-            c_addr = tl.minimum(tl.maximum(c, 0), num_channels - 1)
-            win_ptrs = (out_view_ptr
-                        + c_addr.to(tl.int64)[:, None] * num_cols
-                        + r_offs[None, :])
-            # This mask stops channels beyond the span of the tile from doing
-            # an atomic add.  The ordering is relaxed, as in the tap loop below.
-            tl.atomic_add(win_ptrs, out_window, sem="relaxed",
-                          mask=(v_ok
-                                & ((j <= (c_hi - c_lo))
-                                   & (c >= 0)
-                                   & (c < num_channels))[:, None]
-                                & r_mask[None, :]))
-        else:
-            for tc in _tap_range(0, 2 * DET_CHANNEL_RADIUS + 1):
-                n_tap = centers + (tc - DET_CHANNEL_RADIUS)
-                w_chan = tl.maximum(
-                    (w_p_c + 1.0) / 2.0
-                    - _tl_abs(n_p - n_tap.to(tl.float32)), 0.0)
-                w_chan = tl.minimum(w_chan, clip) * weight_scale
-                n_chan = tl.minimum(tl.maximum(n_tap, 0), num_channels - 1)
-                out_ptrs = (out_view_ptr
-                            + n_chan.to(tl.int64)[:, None] * num_cols
-                            + r_offs[None, :])
-                # Relaxed ordering is enough, because no program reads the output while the
-                # kernel runs.  The default ordering, acq_rel, also orders each add against the
-                # other memory accesses.
-                tl.atomic_add(out_ptrs, w_chan[:, None] * vals, sem="relaxed",
-                              mask=(v_ok & tile_mask
-                                    & ((n_tap >= 0)
-                                       & (n_tap < num_channels))[:, None]))
+    zeros = tl.zeros((BLOCK_R,), dtype=tl.float32)
+    sums = (zeros,) * (2 * DET_CHANNEL_RADIUS + 1)
+    for center in range(first_center, end_center):
+        end = tl.load(first_view_ptr + center + 1)
+        for position in range(tl.load(first_view_ptr + center), end, BLOCK_P):
+            positions = position + tl.arange(0, BLOCK_P)
+            p_mask = positions < end
+            p = tl.load(order_view_ptr + positions, mask=p_mask, other=0)
+            vals = tl.load(values_ptr + p.to(tl.int64)[:, None] * num_cols + r_offs[None, :],
+                           mask=p_mask[:, None] & r_mask[None, :], other=0.0)
+            sums = _add_to_channels(sums, vals, tl.load(n_p_view_ptr + p) - center, w_p_c,
+                                    DET_CHANNEL_RADIUS)
+        # The later pixels do not project to this channel, so its sum is complete.
+        channel = center - DET_CHANNEL_RADIUS
+        out_ptrs = out_view_ptr + channel * num_cols + r_offs
+        mask = r_mask & (channel >= first_channel)
+        rows = weight_scale * sums[0]
+        if ADD:
+            rows += tl.load(out_ptrs, mask=mask, other=0.0)
+        tl.store(out_ptrs, rows, mask=mask)
+        sums = sums[1:] + (zeros,)
+
+
+def _pixels_by_channel(centers, num_channels, det_channel_radius):
+    """This function sorts the pixels of each view by the channel of their center.
+
+    ``centers`` has the shape (views, pixels).  The function returns two int32 arrays.  The first
+    array has the same shape, and it holds the pixels of each view in the new order.  The second
+    array has the shape (views, ``num_channels + 2 * det_channel_radius + 1``).  Its entry
+    ``c + det_channel_radius`` is the position of the first pixel whose center is at least ``c``.
+    """
+    # The pixels with a center below -det_channel_radius or above the last bound do not project to
+    # the detector.
+    last_bound = int(num_channels) + int(det_channel_radius)
+    # The sort is faster for 16-bit integers.
+    dtype = torch.int16 if last_bound <= torch.iinfo(torch.int16).max else torch.int32
+    channels = centers.clamp(-int(det_channel_radius) - 1, last_bound).to(dtype)
+    channels, order = torch.sort(channels, dim=1, stable=True)
+    bounds = torch.arange(-int(det_channel_radius), last_bound + 1, dtype=dtype,
+                          device=centers.device)
+    first = torch.searchsorted(channels, bounds.expand(len(centers), -1).contiguous(),
+                               out_int32=True)
+    return order.to(torch.int32), first
 
 
 @torch.compiler.disable
@@ -460,7 +472,8 @@ def _parallel_forward_view_batch_triton(values, pixel_indices,
                                         delta_voxel_row, det_channel_radius,
                                         det_row_radius, vox_slice_radius,
                                         slice_start=0, plan=None,
-                                        accumulate_into=None, kernel_order=None):
+                                        accumulate_into=None, kernel_order=None,
+                                        replace=False):
     """This function computes the parallel-beam forward projection of one batch
     of views with a Triton kernel.  It replaces
     :func:`mbirtorch.parallel_beam._parallel_forward_view_batch`.
@@ -475,6 +488,9 @@ def _parallel_forward_view_batch_triton(values, pixel_indices,
     stored in the :class:`mbirtorch.projectors.KernelOrder` ``kernel_order``.  If it
     is given, the kernel adds the projection to it in place, and the function
     returns it.  ``values`` must then have one column for every detector row.
+
+    If ``replace`` is True, the function replaces the values in ``accumulate_into``
+    and does not add to them.
     """
     if triton is None:
         raise RuntimeError('the Triton parallel forward body was called '
@@ -507,39 +523,30 @@ def _parallel_forward_view_batch_triton(values, pixel_indices,
         assert kernel_order.first_row == 0
         assert tuple(accumulate_into.shape) == (num_views, num_channels, launch_cols)
     if sorted_forward_enabled():
-        # In each view, the pixels are sorted by the channel of their center.  The
-        # permutation maps each sorted position back to its row of ``values``.
-        order = torch.argsort(n_p, dim=1)
-        contract = [torch.gather(n_p, 1, order).contiguous(),
-                    torch.gather(centers, 1, order).contiguous(),
-                    w_p_c.reshape(num_views).contiguous(),
-                    weight_scale.reshape(num_views).contiguous()]
-        perm = order.to(torch.int32).contiguous()
+        radius = int(det_channel_radius)
+        order, first = _pixels_by_channel(centers, num_channels, radius)
+        # The kernel writes every value, so a new output needs no zeros.
+        add = accumulate_into is not None and not replace
         out = accumulate_into
         if out is None:
-            out = torch.zeros((num_views, num_channels, launch_cols), dtype=_F32,
+            out = torch.empty((num_views, num_channels, launch_cols), dtype=_F32,
                               device=values.device)
-        block_p = PARALLEL_SORTED_BLOCK_P
-        block_r = max(PARALLEL_SORTED_MIN_R,
-                      _tile_size(PARALLEL_SORTED_BLOCK_R, launch_cols,
-                                 PARALLEL_SORTED_MIN_R))
-        grid = (-(-num_pixels // block_p), -(-launch_cols // block_r),
-                -(-num_views // PARALLEL_SORTED_VIEW_CHUNK))
-        launch_key = ('pfwd_sorted', values.device.index, int(det_channel_radius),
-                      block_p, block_r, int(num_views),
+        block_r = _tile_size(PARALLEL_SORTED_BLOCK_R, launch_cols, PARALLEL_SORTED_MIN_R)
+        block_p = PARALLEL_SORTED_BLOCK_P[block_r]
+        grid = (PARALLEL_SORTED_VIEW_GROUP * -(-int(num_channels) // PARALLEL_SORTED_BLOCK_C),
+                -(-num_views // PARALLEL_SORTED_VIEW_GROUP), -(-launch_cols // block_r))
+        launch_key = ('pfwd_sorted', values.device.index, radius, add, block_r, int(num_views),
                       int(num_pixels), int(num_channels), launch_cols)
         first_launch = launch_key not in _COMPILED_LAUNCH_KEYS
         compile_lock = (compile_serialized() if first_launch
                         else contextlib.nullcontext())
         with torch.cuda.device(values.device), compile_lock:
             _parallel_forward_sorted_kernel[grid](
-                *contract, values, perm, out,
-                int(num_views), int(num_pixels), int(num_channels),
-                launch_cols, int(num_channels) * launch_cols,
-                VIEW_CHUNK=PARALLEL_SORTED_VIEW_CHUNK,
-                WINDOW=PARALLEL_SORTED_WINDOW,
-                DET_CHANNEL_RADIUS=int(det_channel_radius), BLOCK_P=block_p,
-                BLOCK_R=block_r,
+                n_p.contiguous(), w_p_c.reshape(num_views).contiguous(),
+                weight_scale.reshape(num_views).contiguous(), order, first, values, out,
+                int(num_views), int(num_pixels), int(num_channels), launch_cols,
+                DET_CHANNEL_RADIUS=radius, VIEW_GROUP=PARALLEL_SORTED_VIEW_GROUP,
+                BLOCK_C=PARALLEL_SORTED_BLOCK_C, BLOCK_R=block_r, BLOCK_P=block_p, ADD=add,
                 num_warps=PARALLEL_SORTED_NUM_WARPS,
                 num_stages=PARALLEL_SORTED_NUM_STAGES)
         _COMPILED_LAUNCH_KEYS.add(launch_key)
@@ -560,6 +567,8 @@ def _parallel_forward_view_batch_triton(values, pixel_indices,
     if out is None:
         out = torch.zeros((num_views, num_channels, launch_cols), dtype=_F32,
                           device=values.device)
+    elif replace:
+        out.zero_()
 
     block_p = _tile_size(PARALLEL_FWD_BLOCK_P, num_pixels,
                          PARALLEL_FWD_MIN_TILE)
@@ -595,6 +604,8 @@ def _parallel_forward_view_batch_triton(values, pixel_indices,
 _parallel_forward_view_batch_triton._mbirtorch_no_compile = True
 # The projection loop reads this attribute.  The function can add into a sinogram in this order.
 _parallel_forward_view_batch_triton._kernel_order = _parallel_kernel_order
+# The projection loop reads this attribute.  The function has the argument ``replace``.
+_parallel_forward_view_batch_triton._can_replace = True
 
 
 def _parallel_forward_view_batch_cost(num_pixels, num_value_cols, args):
@@ -604,8 +615,8 @@ def _parallel_forward_view_batch_cost(num_pixels, num_value_cols, args):
 
     Each view uses 16 bytes per pixel for the arrays from
     ``_parallel_hfan_math``.  Each view also uses its output sinogram view with
-    the padded column count.  The kernel that sorts the pixels uses 20 more
-    bytes per pixel in each view.
+    the padded column count.  The kernel that sorts the pixels uses up to 20
+    more bytes per pixel in each view.
     """
     plane_bytes = (4 * int(args['num_channels'])
                    * padded_kernel_width(num_value_cols))
@@ -624,10 +635,9 @@ def _parallel_forward_view_peak_bytes(num_pixels, num_value_cols, args):
     forward projection kernel.  The memory estimate uses this value.  The view batch size uses
     :func:`_parallel_forward_view_batch_cost` instead.
 
-    The kernel that sorts the pixels peaks at 28 bytes per pixel in each view.  At that point
-    it holds ``n_p`` and ``centers``, the sort order as int64 and int32 arrays, the two sorted
-    arrays, and the output sinogram view.  The kernel that loops over the channel taps peaks at 20 bytes
-    per pixel inside ``_parallel_hfan_math``.  Each view also uses its output sinogram view.
+    The kernel that sorts the pixels peaks at 28 bytes per pixel in each view, while
+    :func:`_pixels_by_channel` sorts them.  The kernel that loops over the channel taps peaks at 20
+    bytes per pixel inside ``_parallel_hfan_math``.  Each view also uses its output sinogram view.
     """
     pixel_bytes = 28 if sorted_forward_enabled() else 20
     # With zero pixels, the cost function returns the bytes of the sinogram view alone.

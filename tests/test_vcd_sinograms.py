@@ -55,10 +55,12 @@ def _with_kernel_order(forward, back, kernel_order_function):
     """This function wraps the two torch projection functions of a geometry.  The new functions
     accept the same orders as the hand-written kernels of this geometry."""
     def forward_with_kernel_order(values, pixel_indices, view_params, accumulate_into=None,
-                                  kernel_order=None, **args):
+                                  kernel_order=None, replace=False, **args):
         block = forward(values, pixel_indices, view_params, **args)
         if accumulate_into is None:
             return block
+        if replace:
+            accumulate_into.zero_()
         kernel_order.usual_view(accumulate_into).add_(block)
         return accumulate_into
 
@@ -75,6 +77,8 @@ def _with_kernel_order(forward, back, kernel_order_function):
     for function in (forward_with_kernel_order, back_with_kernel_order):
         function._kernel_order = kernel_order_function
         function._mbirtorch_no_compile = True
+    # Only the kernel of ordinary parallel beam can replace the values of the output.
+    forward_with_kernel_order._can_replace = forward is _parallel_forward_view_batch
     return forward_with_kernel_order, back_with_kernel_order
 
 
