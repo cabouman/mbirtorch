@@ -46,7 +46,7 @@ from mbirtorch.triton_parallel import (PARALLEL_BACK_BLOCK_P,
                                        PARALLEL_FWD_BLOCK_P,
                                        PARALLEL_FWD_BLOCK_R,
                                        PARALLEL_SORTED_BLOCK_C,
-                                       PARALLEL_SORTED_FEW_ROWS,
+                                       PARALLEL_SORTED_BLOCK_R,
                                        PARALLEL_SORTED_VIEW_GROUP,
                                        _parallel_back_view_batch_triton,
                                        _parallel_forward_view_batch_triton,
@@ -407,7 +407,7 @@ def test_parallel_back_kernel_with_more_than_2_31_values_in_a_batch():
 
 
 @requires_cuda
-@pytest.mark.parametrize("num_rows", [41, PARALLEL_SORTED_FEW_ROWS + 1])
+@pytest.mark.parametrize("num_rows", [41, PARALLEL_SORTED_BLOCK_R + 1])
 @pytest.mark.parametrize("sorted_forward", ["0", "1"])
 def test_parallel_forward_kernels_add_into_a_stored_sinogram(sorted_forward, num_rows, monkeypatch):
     # The sorted kernel reads several pixels at once for the smaller number of rows.
@@ -451,7 +451,7 @@ def test_sorted_and_tap_forward_kernels_agree(monkeypatch):
 
 
 @requires_cuda
-@pytest.mark.parametrize("num_rows", [12, PARALLEL_SORTED_FEW_ROWS + 1])
+@pytest.mark.parametrize("num_rows", [12, PARALLEL_SORTED_BLOCK_R + 1])
 @pytest.mark.parametrize("case", ["empty_channels", "wide_voxels", "pixels_outside_detector",
                                   "last_group_of_views"])
 def test_sorted_forward_kernel_with_several_blocks_of_channels(case, num_rows):

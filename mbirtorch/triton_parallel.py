@@ -51,10 +51,9 @@ PARALLEL_SORTED_NUM_WARPS = 1
 PARALLEL_SORTED_NUM_STAGES = 1
 # This is the smallest number of rows of one program.
 PARALLEL_SORTED_MIN_R = 16
-# With at most FEW_ROWS rows, a program reads FEW_ROWS_BLOCK_P pixels at once.  One pixel at a time
-# would give its threads too little work.
-PARALLEL_SORTED_FEW_ROWS = 64
-PARALLEL_SORTED_FEW_ROWS_BLOCK_P = 16
+# This dictionary gives the number of pixels that a program reads at once, for each number of rows of
+# a program.  With few rows, one pixel at a time would give the threads too little work.
+PARALLEL_SORTED_BLOCK_P = {16: 16, 32: 16, 64: 16, 128: 8, 256: 1}
 # Successive programs compute the same channels in this number of neighboring views.  They read many
 # of the same voxels at about the same time, so the L2 cache can serve them.
 PARALLEL_SORTED_VIEW_GROUP = 8
@@ -533,7 +532,7 @@ def _parallel_forward_view_batch_triton(values, pixel_indices,
             out = torch.empty((num_views, num_channels, launch_cols), dtype=_F32,
                               device=values.device)
         block_r = _tile_size(PARALLEL_SORTED_BLOCK_R, launch_cols, PARALLEL_SORTED_MIN_R)
-        block_p = PARALLEL_SORTED_FEW_ROWS_BLOCK_P if block_r <= PARALLEL_SORTED_FEW_ROWS else 1
+        block_p = PARALLEL_SORTED_BLOCK_P[block_r]
         grid = (PARALLEL_SORTED_VIEW_GROUP * -(-int(num_channels) // PARALLEL_SORTED_BLOCK_C),
                 -(-num_views // PARALLEL_SORTED_VIEW_GROUP), -(-launch_cols // block_r))
         launch_key = ('pfwd_sorted', values.device.index, radius, add, block_r, int(num_views),
