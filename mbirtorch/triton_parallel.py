@@ -43,16 +43,14 @@ PARALLEL_FWD_MIN_TILE = 8
 PARALLEL_FWD_VIEW_CHUNK = 128
 
 # These constants are for the forward kernel that sorts the pixels by channel.  One program
-# computes BLOCK_C channels and BLOCK_R rows of one view.  The sizes were measured on an H100 and on
-# an AMD MI210 on 2026-12-27.
+# computes BLOCK_C channels of one view.  The sizes were measured on an H100 and on an AMD MI210 on
+# 2026-12-27.
 PARALLEL_SORTED_BLOCK_C = 16
-PARALLEL_SORTED_BLOCK_R = 256
 PARALLEL_SORTED_NUM_WARPS = 1
 PARALLEL_SORTED_NUM_STAGES = 1
-# This is the smallest number of rows of one program.
-PARALLEL_SORTED_MIN_R = 16
-# This dictionary gives the number of pixels that a program reads at once, for each number of rows of
-# a program.  With few rows, one pixel at a time would give the threads too little work.
+# The keys of this dictionary are the numbers of rows that one program can compute.  Each value is
+# the number of pixels that the program then reads at once.  With few rows, one pixel at a time
+# would give the threads too little work.
 PARALLEL_SORTED_BLOCK_P = {16: 16, 32: 16, 64: 16, 128: 8, 256: 1}
 # Successive programs compute the same channels in this number of neighboring views.  They read many
 # of the same voxels at about the same time, so the L2 cache can serve them.
@@ -403,7 +401,8 @@ def _parallel_forward_sorted_kernel(n_p_ptr, w_p_c_ptr, weight_scale_ptr, order_
     first_channel = tl.program_id(0) // VIEW_GROUP * BLOCK_C
     end_channel = tl.minimum(first_channel + BLOCK_C, num_channels)
     first_center = first_channel - DET_CHANNEL_RADIUS
-    # The last group can have fewer views.  The loop of its other programs is empty.
+    # The last group can have fewer views.  A program without a view has an empty loop, and it uses
+    # the pointers of the last view.
     end_center = tl.where(view < num_views, end_channel + DET_CHANNEL_RADIUS, first_center)
     v = tl.minimum(view, num_views - 1).to(tl.int64)
     r_offs = tl.program_id(2) * BLOCK_R + tl.arange(0, BLOCK_R)
@@ -531,7 +530,8 @@ def _parallel_forward_view_batch_triton(values, pixel_indices,
         if out is None:
             out = torch.empty((num_views, num_channels, launch_cols), dtype=_F32,
                               device=values.device)
-        block_r = _tile_size(PARALLEL_SORTED_BLOCK_R, launch_cols, PARALLEL_SORTED_MIN_R)
+        block_r = _tile_size(max(PARALLEL_SORTED_BLOCK_P), launch_cols,
+                             min(PARALLEL_SORTED_BLOCK_P))
         block_p = PARALLEL_SORTED_BLOCK_P[block_r]
         grid = (PARALLEL_SORTED_VIEW_GROUP * -(-int(num_channels) // PARALLEL_SORTED_BLOCK_C),
                 -(-num_views // PARALLEL_SORTED_VIEW_GROUP), -(-launch_cols // block_r))
@@ -635,9 +635,11 @@ def _parallel_forward_view_peak_bytes(num_pixels, num_value_cols, args):
     forward projection kernel.  The memory estimate uses this value.  The view batch size uses
     :func:`_parallel_forward_view_batch_cost` instead.
 
-    The kernel that sorts the pixels peaks at 28 bytes per pixel in each view, while
-    :func:`_pixels_by_channel` sorts them.  The kernel that loops over the channel taps peaks at 20
-    bytes per pixel inside ``_parallel_hfan_math``.  Each view also uses its output sinogram view.
+    For the kernel that sorts the pixels, the function counts 28 bytes per pixel in each view.  The
+    sort in :func:`_pixels_by_channel` also uses memory that this number does not contain.  The
+    measured peak was about 50 bytes (2026-12-27).  The kernel that loops over the channel taps
+    peaks at 20 bytes per pixel inside ``_parallel_hfan_math``.  Each view also uses its output
+    sinogram view.
     """
     pixel_bytes = 28 if sorted_forward_enabled() else 20
     # With zero pixels, the cost function returns the bytes of the sinogram view alone.

@@ -21,8 +21,8 @@ the mbirjax rounding carve-out for the kernels' sqrt-vs-atan2 cone divisor.
 The forward kernel scatters with float atomics, so its sums are reordered from
 launch to launch and it is not bit-reproducible; 1e-5 covers that too.
 
-Every test here except test_back_slice_ranges launches a kernel, so it needs
-CUDA and skips without it.
+Every test here launches a kernel, so it needs CUDA and skips without it.  The
+exceptions are the four tests that use _use_fake_gpu.
 """
 
 import types
@@ -32,12 +32,17 @@ import pytest
 import torch
 
 import mbirtorch
-from mbirtorch import triton_cone
+from mbirtorch import kernel_availability, triton_cone
 from mbirtorch._utils import padded_kernel_width
 from mbirtorch.cone_beam import _cone_back_view_batch, _cone_forward_view_batch
-from mbirtorch.triton_cone import (CONE_FWD_BLOCK_P, _back_slice_ranges,
-                                   _cone_back_view_batch_triton,
-                                   _cone_forward_view_batch_triton)
+from mbirtorch.triton_cone import (BACK_BLOCK_SLICES, BACK_MAX_LOADS,
+                                   BACK_SMALL_LAUNCH_MAX_GROUPS, BACK_SMALL_LAUNCH_VOXELS,
+                                   CONE_BACK_MAX_GROUPS, CONE_BACK_NUM_WARPS, CONE_FWD_BLOCK_P,
+                                   CONE_FWD_BLOCK_R, CONE_FWD_MIN_TILE, CONE_FWD_NUM_WARPS,
+                                   HIP_THREAD_LIMIT,
+                                   _back_slice_ranges, _cone_back_view_batch_triton,
+                                   _cone_forward_view_batch_triton, _forward_grid,
+                                   _forward_num_warps, _tile_size)
 
 requires_cuda = pytest.mark.skipif(
     not torch.cuda.is_available(),
@@ -233,9 +238,12 @@ def test_cone_back_kernel_pixel_padding(num_pixels):
 
 
 @requires_cuda
-@pytest.mark.parametrize("num_slices", [10, 40, 70, 150, 300, 600])
-def test_cone_back_kernel_number_of_slices(num_slices):
-    # The sizes of the programs and the number of launches depend on the number of slices.
+@pytest.mark.parametrize("small_launch_voxels", [0, BACK_SMALL_LAUNCH_VOXELS])
+@pytest.mark.parametrize("num_slices", [10, 40, 70, 150, 300, 600, 1000])
+def test_cone_back_kernel_number_of_slices(num_slices, small_launch_voxels, monkeypatch):
+    # The sizes of the programs and the number of launches depend on the number of slices.  If
+    # small_launch_voxels is 0, this small problem runs the programs of a large launch.
+    monkeypatch.setattr(triton_cone, 'BACK_SMALL_LAUNCH_VOXELS', small_launch_voxels)
     model = _cone_model(shape=(3, num_slices, 12))
     sinogram, pixel_indices, view_params, args = _body_inputs(model)
     reference = _cone_back_view_batch(sinogram, pixel_indices, view_params, **args)
@@ -244,26 +252,82 @@ def test_cone_back_kernel_number_of_slices(num_slices):
     # rows.  The kernel and the torch function round this float32 number in different ways.  With
     # 600 rows, the weights then differ by up to about 4e-5.
     assert _rel_max(kernel_out, reference) <= 1e-4
+    # A second call adds the same values to the output, in every launch.
+    expected = 2 * kernel_out
+    _cone_back_view_batch_triton(sinogram, pixel_indices, view_params,
+                                 accumulate_into=kernel_out, **args)
+    assert torch.equal(kernel_out, expected)
+
+
+def _use_fake_gpu(monkeypatch, **properties):
+    """This function makes the kernel module see a GPU with these properties.  A test of the sizes
+    of a launch then needs no GPU."""
+    target = types.SimpleNamespace(**properties)
+    driver = types.SimpleNamespace(active=types.SimpleNamespace(get_current_target=lambda: target))
+    monkeypatch.setattr(triton_cone, 'triton',
+                        types.SimpleNamespace(runtime=types.SimpleNamespace(driver=driver)))
 
 
 @pytest.mark.parametrize("threads_per_warp", [32, 64])
 @pytest.mark.parametrize("max_groups", [8, 16])
-def test_back_slice_ranges(threads_per_warp, max_groups, monkeypatch):
-    # The back kernels compute every slice in exactly one launch.  This test needs no GPU, because
-    # it replaces the function that gives the number of threads in a warp.
-    target = types.SimpleNamespace(warp_size=threads_per_warp)
-    driver = types.SimpleNamespace(active=types.SimpleNamespace(get_current_target=lambda: target))
-    monkeypatch.setattr(triton_cone, 'triton',
-                        types.SimpleNamespace(runtime=types.SimpleNamespace(driver=driver)))
+@pytest.mark.parametrize("radii", [(1, 1), (1, 2), (2, 2), (5, 5)])
+@pytest.mark.parametrize("num_pixels", [1, 10 ** 6])
+def test_back_slice_ranges(threads_per_warp, max_groups, radii, num_pixels, monkeypatch):
+    # The back kernels compute every slice in exactly one launch.
+    _use_fake_gpu(monkeypatch, warp_size=threads_per_warp)
+    num_taps = (2 * radii[0] + 1) * (2 * radii[1] + 1)
     for num_slices in range(16, 2049, 16):
+        ranges = _back_slice_ranges(num_slices, num_pixels, *radii, 4, max_groups)
         end = 0
-        for first_slice, num_programs, sizes in _back_slice_ranges(num_slices, 4, max_groups):
+        for first_slice, num_programs, sizes in ranges:
             assert first_slice == end
             program_slices = sizes['GROUPS'] * sizes['GROUP_SLICES']
             end += num_programs * program_slices
             # Every thread of the 4 warps has its own pixel or slice.
             assert sizes['BLOCK_P'] * sizes['GROUP_SLICES'] == 4 * threads_per_warp
-        assert num_slices <= end <= num_slices + program_slices / 4
+            assert sizes['GROUPS'] == 1 or sizes['GROUPS'] * num_taps <= max(BACK_MAX_LOADS,
+                                                                             9 * max_groups)
+        if num_pixels == 1:
+            assert len(ranges) == 1 and sizes['GROUPS'] <= BACK_SMALL_LAUNCH_MAX_GROUPS
+            assert num_slices <= end < num_slices + program_slices
+        else:
+            assert num_slices <= end <= num_slices + program_slices / 4
+
+
+@pytest.mark.parametrize("threads_per_warp", [32, 64])
+def test_kernel_check_runs_the_largest_programs(threads_per_warp, monkeypatch):
+    # The check of the back kernel at its first use must cover the programs of a large scan.
+    _, pixel_indices, _, args = kernel_availability._cone_self_check_problem('cpu')
+    _use_fake_gpu(monkeypatch, warp_size=threads_per_warp)
+    ranges = _back_slice_ranges(padded_kernel_width(args['num_slices']), len(pixel_indices),
+                                args['det_channel_radius'], args['det_row_radius'],
+                                CONE_BACK_NUM_WARPS, CONE_BACK_MAX_GROUPS)
+    _, _, sizes = ranges[0]
+    assert sizes['GROUPS'] * sizes['GROUP_SLICES'] == BACK_BLOCK_SLICES
+
+
+@pytest.mark.parametrize("threads_per_warp", [32, 64])
+def test_forward_num_warps(threads_per_warp, monkeypatch):
+    # With the assembly instruction, a program must not have more threads than values.
+    _use_fake_gpu(monkeypatch, warp_size=threads_per_warp)
+    for num_rows in (16, 32, 64, 128, 1024):
+        block_r = _tile_size(CONE_FWD_BLOCK_R, num_rows, CONE_FWD_MIN_TILE)
+        num_warps = _forward_num_warps(CONE_FWD_NUM_WARPS, CONE_FWD_BLOCK_P * block_r)
+        assert 1 <= num_warps <= CONE_FWD_NUM_WARPS
+        assert num_warps * threads_per_warp <= CONE_FWD_BLOCK_P * block_r
+
+
+@pytest.mark.parametrize("backend,num_pixels,expected_group", [("hip", 2 ** 24 - 8, 4),
+                                                               ("hip", 2 ** 24, 1),
+                                                               ("cuda", 2 ** 24, 4)])
+def test_forward_grid(backend, num_pixels, expected_group, monkeypatch):
+    # In this test, a program has 512 threads for 8 pixels.  With groups of 4 views, 2 ** 24 pixels
+    # need as many threads as HIP does not support.
+    _use_fake_gpu(monkeypatch, backend=backend, warp_size=64)
+    grid, view_group = _forward_grid(num_pixels, num_views=6, block_p=8, view_group=4, num_warps=8)
+    assert view_group == expected_group
+    assert grid == (num_pixels // 8 * view_group, {4: 2, 1: 6}[view_group])
+    assert backend == "cuda" or grid[0] * 512 < HIP_THREAD_LIMIT
 
 
 @requires_cuda
@@ -324,6 +388,41 @@ def test_cone_forward_kernel_parity(geometry):
     rel = _rel_max(kernel_out, reference)
     print(f"cone forward triton parity ({geometry}): rel_max = {rel:.2e}")
     assert rel <= 1e-5
+
+
+@requires_cuda
+@pytest.mark.parametrize("num_rows", [12, 30, 60, 150])
+def test_cone_forward_kernel_number_of_rows(num_rows):
+    # The four cases use the four sizes of a program.  The volume is twice as wide as the detector.
+    # The kernel must not add the pixels that project to channels that do not exist.
+    model = _cone_model(shape=(6, num_rows, 12))
+    recon_rows, recon_cols, num_slices = model.get_params('recon_shape')
+    model.set_params(no_warning=True,
+                     recon_shape=(2 * recon_rows, 2 * recon_cols, num_slices))
+    _, pixel_indices, view_params, args = _body_inputs(model)
+    values = _voxel_values(model, pixel_indices)
+    reference = _cone_forward_view_batch(values, pixel_indices, view_params, **args)
+    kernel_out = _cone_forward_view_batch_triton(values, pixel_indices, view_params, **args)
+    assert _rel_max(kernel_out, reference) <= 1e-5
+
+
+@requires_cuda
+def test_cone_kernels_with_pixels_behind_the_source():
+    # The source is 2.75 from the axis, and the corner pixels are 2.83 from it.  In the views at 45
+    # degrees, one corner is therefore behind the source.  Its weights in the channel direction are
+    # negative, and the kernels must use them as the torch functions do.
+    model = _cone_model(shape=(8, 6, 7))
+    model.set_params(no_warning=True, source_iso_dist=2.75, source_detector_dist=3.0,
+                     delta_voxel=1.0, recon_shape=(5, 5, 5))
+    sinogram, _, view_params, args = _body_inputs(model)
+    pixel_indices = torch.arange(25, device=sinogram.device)
+    values = _voxel_values(model, pixel_indices)
+    for torch_function, kernel_function, inputs in (
+            (_cone_back_view_batch, _cone_back_view_batch_triton, sinogram),
+            (_cone_forward_view_batch, _cone_forward_view_batch_triton, values)):
+        reference = torch_function(inputs, pixel_indices, view_params, **args)
+        kernel_out = kernel_function(inputs, pixel_indices, view_params, **args)
+        assert _rel_max(kernel_out, reference) <= 1e-5
 
 
 @requires_cuda

@@ -24,12 +24,12 @@ from .projectors import compile_serialized
 # The Triton helper functions come from the cone-beam module.  All kernels share
 # _COMPILED_LAUNCH_KEYS, and each key starts with the name of its kernel.
 from .triton_cone import (_COMPILED_LAUNCH_KEYS, _atomic_add, _back_slice_ranges,
-                          _cone_kernel_order, _forward_num_warps, _jit, _padded_accumulator,
-                          _tap_range, _tile_size, _tl_abs, _tl_floor, _use_add_assembly, tl, triton)
+                          _cone_kernel_order, _forward_grid, _forward_num_warps, _jit,
+                          _padded_accumulator, _tap_range, _tile_size, _tl_abs, _tl_floor,
+                          _use_add_assembly, tl, triton)
 
 _F32 = torch.float32
 
-# The tile constants below are the same as in the cone-beam kernels.
 MULTIAXIS_BACK_NUM_WARPS = 4
 # One thread of the back kernel computes at most this many slices.  With 16 slices, the kernel
 # is slower on an H100 (2026-12-26).
@@ -303,7 +303,8 @@ def _multiaxis_back_view_batch_triton(sino_batch, pixel_indices,
     # The kernel runs on the device of the input tensors.
     with torch.cuda.device(sino_batch.device), compile_lock:
         for first_slice, num_programs, sizes in _back_slice_ranges(
-                launch_band, MULTIAXIS_BACK_NUM_WARPS, MULTIAXIS_BACK_MAX_GROUPS):
+                launch_band, num_pixels, det_channel_radius, det_row_radius,
+                MULTIAXIS_BACK_NUM_WARPS, MULTIAXIS_BACK_MAX_GROUPS):
             _multiaxis_back_kernel[-(-num_pixels // sizes['BLOCK_P']), num_programs](
                 *contract, sino_t, out,
                 int(num_views), int(num_pixels), int(num_channels),
@@ -557,8 +558,6 @@ def _multiaxis_forward_view_batch_triton(values, pixel_indices,
 
     block_p = _tile_size(MULTIAXIS_FWD_BLOCK_P, num_pixels, MULTIAXIS_FWD_MIN_TILE)
     block_r = _tile_size(MULTIAXIS_FWD_BLOCK_R, launch_rows, MULTIAXIS_FWD_MIN_TILE)
-    grid = (-(-num_pixels // block_p) * MULTIAXIS_FWD_VIEW_GROUP,
-            -(-num_views // MULTIAXIS_FWD_VIEW_GROUP))
     # The columns of ``values`` past the last slice of the volume are padding.
     num_valid_slices = max(0, min(band_len, int(num_slices) - int(slice_start)))
     # The kernel clamps the slice center to these bounds.
@@ -572,6 +571,9 @@ def _multiaxis_forward_view_batch_triton(values, pixel_indices,
     compile_lock = compile_serialized() if first_launch else contextlib.nullcontext()
     # The kernel runs on the device of the input tensors.
     with torch.cuda.device(values.device), compile_lock:
+        num_warps = _forward_num_warps(MULTIAXIS_FWD_NUM_WARPS, block_p * block_r)
+        grid, view_group = _forward_grid(num_pixels, num_views, block_p, MULTIAXIS_FWD_VIEW_GROUP,
+                                         num_warps)
         _multiaxis_forward_kernel[grid](
             *contract, values, out,
             int(num_views), int(num_pixels), int(num_channels), launch_rows,
@@ -579,9 +581,8 @@ def _multiaxis_forward_view_batch_triton(values, pixel_indices,
             band_len, int(slice_start), num_valid_slices,
             _SLOPE_FLOOR, k_center_lo, k_center_hi,
             DET_CHANNEL_RADIUS=int(det_channel_radius), SLICE_RADIUS=slice_radius,
-            VIEW_GROUP=MULTIAXIS_FWD_VIEW_GROUP, BLOCK_P=block_p, BLOCK_R=block_r,
-            ADD_ASSEMBLY=_use_add_assembly(),
-            num_warps=_forward_num_warps(MULTIAXIS_FWD_NUM_WARPS, block_p * block_r),
+            VIEW_GROUP=view_group, BLOCK_P=block_p, BLOCK_R=block_r,
+            ADD_ASSEMBLY=_use_add_assembly(), num_warps=num_warps,
             num_stages=MULTIAXIS_FWD_NUM_STAGES)
     _COMPILED_LAUNCH_KEYS.add(launch_key)
     if accumulate_into is not None:

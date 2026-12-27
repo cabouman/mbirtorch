@@ -61,22 +61,43 @@ _tap_range = _tl_builtin('static_range') or range
 
 # This is the architecture of the AMD GPUs MI210, MI250, and MI250X.
 MI200_ARCHITECTURE = 'gfx90a'
-# These three constants are for the back kernels of cone beam and multi-axis parallel beam.
+# These six constants are for the back kernels of cone beam and multi-axis parallel beam.
 # The function _back_slice_ranges uses them.
 # One program computes at most this many slices of a pixel.  The number of GPU registers limits it.
+# This constant matters only for GPUs with 64 threads in a warp.
 BACK_BLOCK_SLICES = 512
-# The threads that run together compute at least this many adjacent slices.
+# The threads that run together compute at least this many adjacent slices.  With 8 adjacent slices,
+# the cone kernel took 33% longer for 32 slices on an H100, and 36% longer on an MI210 (2026-12-26).
 BACK_MIN_GROUP_SLICES = 16
-# This fraction of the last program's slices can be beyond the last slice of the volume.
+# This fraction of the last program's slices can be beyond the last slice of the volume.  One such
+# program is about as fast as two smaller programs (estimated from times on both GPUs, 2026-12-26).
 BACK_EMPTY_FRACTION = 0.25
+# If a footprint has more than 3 channels or more than 3 rows, one thread computes several slices
+# only if it loads at most this many values from each view.  With more values, most kernels took
+# longer on an H100 and on an MI210.  For voxels of twice the default size, 16 slices per thread
+# took 83% longer than 2 on an H100 (2026-12-27).
+BACK_MAX_LOADS = 72
+# If a launch computes fewer voxels than this number, the GPU runs most of the programs at the same
+# time.  Small programs are then faster than large ones, and one launch is faster than several.  Of
+# several numbers from 200,000 to 1,000,000, this one was the best on an H100 and on an MI210
+# (2026-12-27).
+BACK_SMALL_LAUNCH_VOXELS = 700_000
+# In such a launch, one thread computes at most this many slices.
+BACK_SMALL_LAUNCH_MAX_GROUPS = 2
 
-# One thread of the cone back kernel computes at most this many slices.
+# One thread of the cone back kernel computes at most this many slices.  With 8 slices, the kernel
+# took 29% longer for 1008 slices on an H100 (2026-12-26).
 CONE_BACK_MAX_GROUPS = 16
 CONE_BACK_NUM_WARPS = 4
 CONE_BACK_NUM_STAGES = 1
-# On the MI200 series, at most this many warps run on one SIMD unit at the same time.  Each warp can
-# then use more registers, so the kernel starts more loads before it waits for their values.
+# On the MI200 series, the compiler plans for exactly this many warps on one SIMD unit.  Each warp
+# can then use up to 168 registers, so the kernel starts more loads before it waits for their
+# values.  This value was the fastest one from 1 to 4 on an MI210 (2026-12-27).
 CONE_BACK_MI200_WAVES_PER_EU = 3
+# Programs with fewer groups of slices do not use this option.  With it, the back projection of 16
+# slices on an MI210 took 12% longer for one subset of the pixels, and 21% less time for all pixels
+# (2026-12-27).
+CONE_BACK_MI200_MIN_GROUPS = 2
 # The number of views in a batch when the model's view_batch_size is None.  The calling
 # code may use a smaller batch to fit in memory.
 CONE_BACK_VIEW_CHUNK = 128
@@ -89,6 +110,10 @@ CONE_FWD_MIN_TILE = 8
 CONE_FWD_VIEW_CHUNK = 128
 # The programs that compute the same pixels in this many views have consecutive numbers.
 CONE_FWD_VIEW_GROUP = 4
+
+# HIP, the library that starts kernels on AMD GPUs, does not support this many threads in one
+# dimension of a launch.
+HIP_THREAD_LIMIT = 2 ** 32
 
 # This set holds the launch keys whose triton compilation has finished in this process.
 # A key starts with the kernel name and holds the integer arguments and the constexprs.
@@ -198,7 +223,7 @@ def _cone_back_kernel(n_p_ptr, centers_ptr, w_p_c_ptr, weight_scale_ptr,
                 if COEFF_POWER == 2:
                     w_chan = w_chan * w_chan
                 if REUSE_CENTER:
-                    n_chan = tl.where(w_chan > 0.0, n_tap, center_chan)
+                    n_chan = tl.where(w_chan != 0.0, n_tap, center_chan)
                 else:
                     n_chan = tl.minimum(tl.maximum(n_tap, 0), num_channels - 1)
                 # The views have the channel axis before the row axis.  The row axis is
@@ -210,7 +235,8 @@ def _cone_back_kernel(n_p_ptr, centers_ptr, w_p_c_ptr, weight_scale_ptr,
             acc = acc + w_row * row_vals
 
     # If Triton knows that the slices are adjacent in the output, it gives 4 adjacent slices to
-    # each thread in the whole kernel.  This step is always 1, but Triton does not know its value.
+    # each thread in the whole kernel.  The threads of a warp then read detector rows that are far
+    # apart, and the kernel is slower.  This step is always 1, but Triton does not know its value.
     step = (row_stride > 0).to(tl.int32)
     out_ptrs = out_ptr + p_offs.to(tl.int64)[None, :, None] * band_len + l_offs * step
     if ACCUMULATE:
@@ -231,25 +257,40 @@ def _tile_size(cap, extent, min_tile):
     return max(int(min_tile), min(int(cap), _next_pow2(extent)))
 
 
-def _back_slice_ranges(num_slices, num_warps, max_groups):
+def _back_slice_ranges(num_slices, num_pixels, det_channel_radius, det_row_radius, num_warps,
+                       max_groups):
     """This function divides the slices of a back projection into ranges.  A wrapper launches the
     back kernel once for each range.
 
     One program computes ``BLOCK_P`` pixels and ``GROUPS`` groups of ``GROUP_SLICES`` adjacent
-    slices.  Large programs are the fastest.  But the last program of a range can also compute
-    slices beyond the last slice, and this work is wasted.  The function therefore uses smaller
-    programs for the last slices.
+    slices.  Each of its threads computes one pixel and one slice of every group.  Large programs
+    are the fastest if a launch computes many voxels.  But the last program of a range can also
+    compute slices beyond the last slice, and this work is wasted.  The function therefore uses
+    smaller programs for the last slices.  If a launch computes few voxels, the function returns
+    only one range with small programs.
 
-    ``num_slices`` is a multiple of 16.  ``max_groups`` is the largest number of groups.  The
-    function returns a list with one entry for each range.  The entry has the first slice of the
-    range, the number of programs along the slices, and a dictionary with the three sizes.
+    ``num_slices`` is a multiple of 16.  The footprint of a voxel has ``2 * det_channel_radius + 1``
+    channels and ``2 * det_row_radius + 1`` rows.  ``num_warps`` is the number of warps of a program.
+    ``max_groups`` is the largest number of groups for a footprint of 3 channels and 3 rows.  A
+    larger footprint gets fewer groups.  The function returns a list with one entry for each range.
+    The entry has the first slice of the range, the number of programs along the slices, and a
+    dictionary with the three sizes.
     """
     threads_per_warp = triton.runtime.driver.active.get_current_target().warp_size
     max_groups = min(max_groups, BACK_BLOCK_SLICES // threads_per_warp)
-    block_slices = max_groups * threads_per_warp
+    if det_channel_radius > 1 or det_row_radius > 1:
+        num_taps = (2 * int(det_channel_radius) + 1) * (2 * int(det_row_radius) + 1)
+        max_groups = min(max_groups, max(1, BACK_MAX_LOADS // num_taps))
+    small_launch = int(num_pixels) * num_slices < BACK_SMALL_LAUNCH_VOXELS
+    if small_launch:
+        max_groups = min(max_groups, BACK_SMALL_LAUNCH_MAX_GROUPS)
+    max_groups = _next_pow2(max_groups + 1) // 2        # This is a power of two.
+    block_slices = min(max_groups * threads_per_warp, _next_pow2(num_slices))
     ranges, first_slice = [], 0
     while first_slice < num_slices:
-        num_programs = int((num_slices - first_slice) / block_slices + BACK_EMPTY_FRACTION)
+        full_programs = (num_slices - first_slice) / block_slices
+        num_programs = (math.ceil(full_programs) if small_launch
+                        else int(full_programs + BACK_EMPTY_FRACTION))
         if num_programs > 0:
             groups = min(max_groups, block_slices // BACK_MIN_GROUP_SLICES)
             group_slices = block_slices // groups
@@ -380,10 +421,13 @@ def _cone_back_view_batch_triton(sino_batch, pixel_indices, view_params_batch,
     # worker thread.  The device context makes the launch run on the device of the tensors.
     with torch.cuda.device(sino_batch.device), compile_lock:
         on_mi200 = _is_mi200()
-        # Triton accepts this option only for AMD GPUs.
-        options = {'waves_per_eu': CONE_BACK_MI200_WAVES_PER_EU} if on_mi200 else {}
         for first_slice, num_programs, sizes in _back_slice_ranges(
-                launch_band, CONE_BACK_NUM_WARPS, CONE_BACK_MAX_GROUPS):
+                launch_band, num_pixels, det_channel_radius, det_row_radius,
+                CONE_BACK_NUM_WARPS, CONE_BACK_MAX_GROUPS):
+            options = {}
+            if on_mi200 and sizes['GROUPS'] >= CONE_BACK_MI200_MIN_GROUPS:
+                # Triton accepts this option only for AMD GPUs.
+                options['waves_per_eu'] = CONE_BACK_MI200_WAVES_PER_EU
             _cone_back_kernel[-(-num_pixels // sizes['BLOCK_P']), num_programs](
                 *contract, sino_t, out,
                 int(num_views), int(num_pixels), int(num_channels),
@@ -471,6 +515,21 @@ def _forward_num_warps(cap, num_values):
     """
     threads_per_warp = triton.runtime.driver.active.get_current_target().warp_size
     return min(int(cap), int(num_values) // threads_per_warp)
+
+
+def _forward_grid(num_pixels, num_views, block_p, view_group, num_warps):
+    """This function returns the grid of a forward kernel and the number of views in a group.
+
+    The programs for the same ``block_p`` pixels in ``view_group`` views have consecutive numbers.
+    With many pixels, an AMD GPU does not support so many threads in the first dimension of the
+    grid.  The groups then have one view.
+    """
+    target = triton.runtime.driver.active.get_current_target()
+    num_blocks = -(-int(num_pixels) // block_p)
+    num_threads = num_blocks * view_group * num_warps * target.warp_size
+    if target.backend == 'hip' and num_threads >= HIP_THREAD_LIMIT:
+        view_group = 1
+    return (num_blocks * view_group, -(-int(num_views) // view_group)), view_group
 
 
 @_jit
@@ -605,7 +664,7 @@ def _cone_forward_kernel(n_p_ptr, centers_ptr, w_p_c_ptr, weight_scale_ptr,
             out_ptrs = (out_view_ptr + n_chan * row_stride)[:, None] + r_offs[None, :]
             _atomic_add(out_ptrs, w_chan[:, None] * det_col,
                         tile_mask & ((n_tap >= 0) & (n_tap < num_channels)
-                                     & (w_chan > 0.0))[:, None], ADD_ASSEMBLY)
+                                     & (w_chan != 0.0))[:, None], ADD_ASSEMBLY)
 
 
 @torch.compiler.disable
@@ -668,8 +727,6 @@ def _cone_forward_view_batch_triton(values, pixel_indices, view_params_batch,
 
     block_p = _tile_size(CONE_FWD_BLOCK_P, num_pixels, CONE_FWD_MIN_TILE)
     block_r = _tile_size(CONE_FWD_BLOCK_R, launch_rows, CONE_FWD_MIN_TILE)
-    grid = (-(-num_pixels // block_p) * CONE_FWD_VIEW_GROUP,
-            -(-num_views // CONE_FWD_VIEW_GROUP))
     inv_sdd = (0.0 if math.isinf(float(source_detector_dist))
                else 1.0 / float(source_detector_dist))
     # The kernel clamps the center slice to these bounds.  At the low bound, the highest
@@ -686,6 +743,9 @@ def _cone_forward_view_batch_triton(values, pixel_indices, view_params_batch,
     # The launch runs on the device of the tensors.  The device index is part of the
     # launch key.
     with torch.cuda.device(values.device), compile_lock:
+        num_warps = _forward_num_warps(CONE_FWD_NUM_WARPS, block_p * block_r)
+        grid, view_group = _forward_grid(num_pixels, num_views, block_p, CONE_FWD_VIEW_GROUP,
+                                         num_warps)
         _cone_forward_kernel[grid](
             *contract, values, out,
             int(num_views), int(num_pixels), int(num_channels), launch_rows, row_stride,
@@ -693,9 +753,8 @@ def _cone_forward_view_batch_triton(values, pixel_indices, view_params_batch,
             float(delta_voxel_slice), (int(num_slices) - 1) / 2.0, inv_sdd,
             k_center_lo, k_center_hi,
             DET_CHANNEL_RADIUS=int(det_channel_radius), VOX_SLICE_RADIUS=slice_radius,
-            VIEW_GROUP=CONE_FWD_VIEW_GROUP, BLOCK_P=block_p, BLOCK_R=block_r,
-            ADD_ASSEMBLY=_use_add_assembly(),
-            num_warps=_forward_num_warps(CONE_FWD_NUM_WARPS, block_p * block_r),
+            VIEW_GROUP=view_group, BLOCK_P=block_p, BLOCK_R=block_r,
+            ADD_ASSEMBLY=_use_add_assembly(), num_warps=num_warps,
             num_stages=CONE_FWD_NUM_STAGES)
     _COMPILED_LAUNCH_KEYS.add(launch_key)
     if accumulate_into is not None:

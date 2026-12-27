@@ -67,7 +67,7 @@ import pytest
 import torch
 
 import mbirtorch
-from mbirtorch import kernel_availability
+from mbirtorch import kernel_availability, triton_cone
 from mbirtorch._utils import padded_kernel_width
 from mbirtorch.multiaxis_parallel import (_multiaxis_back_view_batch,
                                           _multiaxis_forward_view_batch,
@@ -301,15 +301,23 @@ def test_multiaxis_back_kernel_pixel_padding(num_pixels):
 
 
 @requires_cuda
-@pytest.mark.parametrize("num_rows", [10, 40, 70, 150, 300, 600])
-def test_multiaxis_back_kernel_number_of_slices(num_rows):
-    # The sizes of the programs and the number of launches depend on the number of slices.
+@pytest.mark.parametrize("small_launch_voxels", [0, triton_cone.BACK_SMALL_LAUNCH_VOXELS])
+@pytest.mark.parametrize("num_rows", [10, 40, 70, 150, 300, 600, 1000])
+def test_multiaxis_back_kernel_number_of_slices(num_rows, small_launch_voxels, monkeypatch):
+    # The sizes of the programs and the number of launches depend on the number of slices.  If
+    # small_launch_voxels is 0, this small problem runs the programs of a large launch.
+    monkeypatch.setattr(triton_cone, 'BACK_SMALL_LAUNCH_VOXELS', small_launch_voxels)
     model = _ma_model(shape=(3, num_rows, 12))
     sinogram, pixel_indices, view_params, args = _body_inputs(model)
     reference = _multiaxis_back_view_batch(sinogram, pixel_indices, view_params, **args)
     kernel_out = _multiaxis_back_view_batch_triton(sinogram, pixel_indices, view_params, **args)
     # test_multiaxis_kernels_span_several_row_chunks explains this tolerance.
     assert _rel_max(kernel_out, reference) <= 1e-4
+    # A second call adds the same values to the output, in every launch.
+    expected = 2 * kernel_out
+    _multiaxis_back_view_batch_triton(sinogram, pixel_indices, view_params,
+                                      accumulate_into=kernel_out, **args)
+    assert torch.equal(kernel_out, expected)
 
 
 @requires_cuda
@@ -468,6 +476,22 @@ def test_multiaxis_forward_kernel_parity(variant):
     print(f"multiaxis forward triton parity ({variant}, "
           f"det_channel_radius={args['det_channel_radius']}): rel_max = {rel:.2e}")
     assert rel <= 1e-5
+
+
+@requires_cuda
+@pytest.mark.parametrize("num_rows", [12, 30, 60, 150])
+def test_multiaxis_forward_kernel_number_of_rows(num_rows):
+    # The four cases use the four sizes of a program.  The volume is twice as wide as the detector.
+    # The kernel must not add the pixels that project to channels that do not exist.
+    model = _ma_model(shape=(6, num_rows, 12))
+    recon_rows, recon_cols, num_slices = model.get_params('recon_shape')
+    model.set_params(no_warning=True,
+                     recon_shape=(2 * recon_rows, 2 * recon_cols, num_slices))
+    _, pixel_indices, view_params, args = _body_inputs(model)
+    values = _voxel_values(model, pixel_indices)
+    reference = _multiaxis_forward_view_batch(values, pixel_indices, view_params, **args)
+    kernel_out = _multiaxis_forward_view_batch_triton(values, pixel_indices, view_params, **args)
+    assert _rel_max(kernel_out, reference) <= 1e-5
 
 
 @requires_cuda
