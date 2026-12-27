@@ -94,6 +94,10 @@ CONE_FWD_VIEW_CHUNK = 128
 # The programs that compute the same pixels in this many views have consecutive numbers.
 CONE_FWD_VIEW_GROUP = 4
 
+# HIP, the library that starts kernels on AMD GPUs, does not support this many threads in one
+# dimension of a launch.
+HIP_THREAD_LIMIT = 2 ** 32
+
 # This set holds the launch keys whose triton compilation has finished in this process.
 # A key starts with the kernel name and holds the integer arguments and the constexprs.
 _COMPILED_LAUNCH_KEYS = set()
@@ -482,6 +486,21 @@ def _forward_num_warps(cap, num_values):
     return min(int(cap), int(num_values) // threads_per_warp)
 
 
+def _forward_grid(num_pixels, num_views, block_p, view_group, num_warps):
+    """This function returns the grid of a forward kernel and the number of views in a group.
+
+    The programs for the same ``block_p`` pixels in ``view_group`` views have consecutive numbers.
+    With many pixels, an AMD GPU does not support so many threads in the first dimension of the
+    grid.  The groups then have one view.
+    """
+    target = triton.runtime.driver.active.get_current_target()
+    num_blocks = -(-int(num_pixels) // block_p)
+    num_threads = num_blocks * view_group * num_warps * target.warp_size
+    if target.backend == 'hip' and num_threads >= HIP_THREAD_LIMIT:
+        view_group = 1
+    return (num_blocks * view_group, -(-int(num_views) // view_group)), view_group
+
+
 @_jit
 def _atomic_add(pointers, values, mask, ADD_ASSEMBLY: tl.constexpr):
     """This function adds ``values`` to the float32 numbers at ``pointers`` where ``mask`` is True.
@@ -677,8 +696,6 @@ def _cone_forward_view_batch_triton(values, pixel_indices, view_params_batch,
 
     block_p = _tile_size(CONE_FWD_BLOCK_P, num_pixels, CONE_FWD_MIN_TILE)
     block_r = _tile_size(CONE_FWD_BLOCK_R, launch_rows, CONE_FWD_MIN_TILE)
-    grid = (-(-num_pixels // block_p) * CONE_FWD_VIEW_GROUP,
-            -(-num_views // CONE_FWD_VIEW_GROUP))
     inv_sdd = (0.0 if math.isinf(float(source_detector_dist))
                else 1.0 / float(source_detector_dist))
     # The kernel clamps the center slice to these bounds.  At the low bound, the highest
@@ -695,6 +712,9 @@ def _cone_forward_view_batch_triton(values, pixel_indices, view_params_batch,
     # The launch runs on the device of the tensors.  The device index is part of the
     # launch key.
     with torch.cuda.device(values.device), compile_lock:
+        num_warps = _forward_num_warps(CONE_FWD_NUM_WARPS, block_p * block_r)
+        grid, view_group = _forward_grid(num_pixels, num_views, block_p, CONE_FWD_VIEW_GROUP,
+                                         num_warps)
         _cone_forward_kernel[grid](
             *contract, values, out,
             int(num_views), int(num_pixels), int(num_channels), launch_rows, row_stride,
@@ -702,9 +722,8 @@ def _cone_forward_view_batch_triton(values, pixel_indices, view_params_batch,
             float(delta_voxel_slice), (int(num_slices) - 1) / 2.0, inv_sdd,
             k_center_lo, k_center_hi,
             DET_CHANNEL_RADIUS=int(det_channel_radius), VOX_SLICE_RADIUS=slice_radius,
-            VIEW_GROUP=CONE_FWD_VIEW_GROUP, BLOCK_P=block_p, BLOCK_R=block_r,
-            ADD_ASSEMBLY=_use_add_assembly(),
-            num_warps=_forward_num_warps(CONE_FWD_NUM_WARPS, block_p * block_r),
+            VIEW_GROUP=view_group, BLOCK_P=block_p, BLOCK_R=block_r,
+            ADD_ASSEMBLY=_use_add_assembly(), num_warps=num_warps,
             num_stages=CONE_FWD_NUM_STAGES)
     _COMPILED_LAUNCH_KEYS.add(launch_key)
     if accumulate_into is not None:

@@ -21,8 +21,8 @@ the mbirjax rounding carve-out for the kernels' sqrt-vs-atan2 cone divisor.
 The forward kernel scatters with float atomics, so its sums are reordered from
 launch to launch and it is not bit-reproducible; 1e-5 covers that too.
 
-Every test here except test_back_slice_ranges launches a kernel, so it needs
-CUDA and skips without it.
+Every test here launches a kernel, so it needs CUDA and skips without it.  The
+exceptions are the three tests that use _use_fake_gpu.
 """
 
 import types
@@ -35,9 +35,11 @@ import mbirtorch
 from mbirtorch import triton_cone
 from mbirtorch._utils import padded_kernel_width
 from mbirtorch.cone_beam import _cone_back_view_batch, _cone_forward_view_batch
-from mbirtorch.triton_cone import (CONE_FWD_BLOCK_P, _back_slice_ranges,
+from mbirtorch.triton_cone import (CONE_FWD_BLOCK_P, CONE_FWD_BLOCK_R, CONE_FWD_MIN_TILE,
+                                   CONE_FWD_NUM_WARPS, HIP_THREAD_LIMIT, _back_slice_ranges,
                                    _cone_back_view_batch_triton,
-                                   _cone_forward_view_batch_triton)
+                                   _cone_forward_view_batch_triton, _forward_grid,
+                                   _forward_num_warps, _tile_size)
 
 requires_cuda = pytest.mark.skipif(
     not torch.cuda.is_available(),
@@ -246,15 +248,20 @@ def test_cone_back_kernel_number_of_slices(num_slices):
     assert _rel_max(kernel_out, reference) <= 1e-4
 
 
-@pytest.mark.parametrize("threads_per_warp", [32, 64])
-@pytest.mark.parametrize("max_groups", [8, 16])
-def test_back_slice_ranges(threads_per_warp, max_groups, monkeypatch):
-    # The back kernels compute every slice in exactly one launch.  This test needs no GPU, because
-    # it replaces the function that gives the number of threads in a warp.
-    target = types.SimpleNamespace(warp_size=threads_per_warp)
+def _use_fake_gpu(monkeypatch, **properties):
+    """This function makes the kernel module see a GPU with these properties.  A test of the sizes
+    of a launch then needs no GPU."""
+    target = types.SimpleNamespace(**properties)
     driver = types.SimpleNamespace(active=types.SimpleNamespace(get_current_target=lambda: target))
     monkeypatch.setattr(triton_cone, 'triton',
                         types.SimpleNamespace(runtime=types.SimpleNamespace(driver=driver)))
+
+
+@pytest.mark.parametrize("threads_per_warp", [32, 64])
+@pytest.mark.parametrize("max_groups", [8, 16])
+def test_back_slice_ranges(threads_per_warp, max_groups, monkeypatch):
+    # The back kernels compute every slice in exactly one launch.
+    _use_fake_gpu(monkeypatch, warp_size=threads_per_warp)
     for num_slices in range(16, 2049, 16):
         end = 0
         for first_slice, num_programs, sizes in _back_slice_ranges(num_slices, 4, max_groups):
@@ -264,6 +271,30 @@ def test_back_slice_ranges(threads_per_warp, max_groups, monkeypatch):
             # Every thread of the 4 warps has its own pixel or slice.
             assert sizes['BLOCK_P'] * sizes['GROUP_SLICES'] == 4 * threads_per_warp
         assert num_slices <= end <= num_slices + program_slices / 4
+
+
+@pytest.mark.parametrize("threads_per_warp", [32, 64])
+def test_forward_num_warps(threads_per_warp, monkeypatch):
+    # With the assembly instruction, a program must not have more threads than values.
+    _use_fake_gpu(monkeypatch, warp_size=threads_per_warp)
+    for num_rows in (16, 32, 64, 128, 1024):
+        block_r = _tile_size(CONE_FWD_BLOCK_R, num_rows, CONE_FWD_MIN_TILE)
+        num_warps = _forward_num_warps(CONE_FWD_NUM_WARPS, CONE_FWD_BLOCK_P * block_r)
+        assert 1 <= num_warps <= CONE_FWD_NUM_WARPS
+        assert num_warps * threads_per_warp <= CONE_FWD_BLOCK_P * block_r
+
+
+@pytest.mark.parametrize("backend,num_pixels,expected_group", [("hip", 2 ** 24 - 8, 4),
+                                                               ("hip", 2 ** 24, 1),
+                                                               ("cuda", 2 ** 24, 4)])
+def test_forward_grid(backend, num_pixels, expected_group, monkeypatch):
+    # In this test, a program has 512 threads for 8 pixels.  With groups of 4 views, 2 ** 24 pixels
+    # need as many threads as HIP does not support.
+    _use_fake_gpu(monkeypatch, backend=backend, warp_size=64)
+    grid, view_group = _forward_grid(num_pixels, num_views=6, block_p=8, view_group=4, num_warps=8)
+    assert view_group == expected_group
+    assert grid == (num_pixels // 8 * view_group, {4: 2, 1: 6}[view_group])
+    assert backend == "cuda" or grid[0] * 512 < HIP_THREAD_LIMIT
 
 
 @requires_cuda
