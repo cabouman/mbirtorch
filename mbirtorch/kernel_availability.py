@@ -28,8 +28,9 @@ ENABLE_PFWD_ENV_VAR = 'MBIRTORCH_ENABLE_TRITON_PFWD'
 SELF_CHECK_REL_TOL = 1e-4
 
 # The test problems of the kernel checks have this number of views, detector rows, and detector
-# channels.  With 136 rows, the checks also run the large programs that a real scan needs.
-SELF_CHECK_SHAPE = (4, 136, 10)
+# channels.  With this size, the checks run the largest programs of all kernels, which a large scan
+# needs.
+SELF_CHECK_SHAPE = (4, 400, 56)
 
 # The result of the first check is cached, because it cannot change within a process.
 _PROBE_RESULT = None

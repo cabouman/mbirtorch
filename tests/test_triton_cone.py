@@ -22,7 +22,7 @@ The forward kernel scatters with float atomics, so its sums are reordered from
 launch to launch and it is not bit-reproducible; 1e-5 covers that too.
 
 Every test here launches a kernel, so it needs CUDA and skips without it.  The
-exceptions are the three tests that use _use_fake_gpu.
+exceptions are the four tests that use _use_fake_gpu.
 """
 
 import types
@@ -32,12 +32,13 @@ import pytest
 import torch
 
 import mbirtorch
-from mbirtorch import triton_cone
+from mbirtorch import kernel_availability, triton_cone
 from mbirtorch._utils import padded_kernel_width
 from mbirtorch.cone_beam import _cone_back_view_batch, _cone_forward_view_batch
-from mbirtorch.triton_cone import (BACK_MAX_LOADS, BACK_SMALL_LAUNCH_MAX_GROUPS,
-                                   BACK_SMALL_LAUNCH_VOXELS, CONE_FWD_BLOCK_P, CONE_FWD_BLOCK_R,
-                                   CONE_FWD_MIN_TILE, CONE_FWD_NUM_WARPS,
+from mbirtorch.triton_cone import (BACK_BLOCK_SLICES, BACK_MAX_LOADS,
+                                   BACK_SMALL_LAUNCH_MAX_GROUPS, BACK_SMALL_LAUNCH_VOXELS,
+                                   CONE_BACK_MAX_GROUPS, CONE_BACK_NUM_WARPS, CONE_FWD_BLOCK_P,
+                                   CONE_FWD_BLOCK_R, CONE_FWD_MIN_TILE, CONE_FWD_NUM_WARPS,
                                    HIP_THREAD_LIMIT,
                                    _back_slice_ranges, _cone_back_view_batch_triton,
                                    _cone_forward_view_batch_triton, _forward_grid,
@@ -291,6 +292,18 @@ def test_back_slice_ranges(threads_per_warp, max_groups, radii, num_pixels, monk
             assert num_slices <= end < num_slices + program_slices
         else:
             assert num_slices <= end <= num_slices + program_slices / 4
+
+
+@pytest.mark.parametrize("threads_per_warp", [32, 64])
+def test_kernel_check_runs_the_largest_programs(threads_per_warp, monkeypatch):
+    # The check of the back kernel at its first use must cover the programs of a large scan.
+    _, pixel_indices, _, args = kernel_availability._cone_self_check_problem('cpu')
+    _use_fake_gpu(monkeypatch, warp_size=threads_per_warp)
+    ranges = _back_slice_ranges(padded_kernel_width(args['num_slices']), len(pixel_indices),
+                                args['det_channel_radius'], args['det_row_radius'],
+                                CONE_BACK_NUM_WARPS, CONE_BACK_MAX_GROUPS)
+    _, _, sizes = ranges[0]
+    assert sizes['GROUPS'] * sizes['GROUP_SLICES'] == BACK_BLOCK_SLICES
 
 
 @pytest.mark.parametrize("threads_per_warp", [32, 64])
