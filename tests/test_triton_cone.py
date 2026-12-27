@@ -235,7 +235,7 @@ def test_cone_back_kernel_pixel_padding(num_pixels):
 
 
 @requires_cuda
-@pytest.mark.parametrize("num_slices", [10, 40, 70, 150, 300, 600])
+@pytest.mark.parametrize("num_slices", [10, 40, 70, 150, 300, 600, 1000])
 def test_cone_back_kernel_number_of_slices(num_slices):
     # The sizes of the programs and the number of launches depend on the number of slices.
     model = _cone_model(shape=(3, num_slices, 12))
@@ -246,6 +246,11 @@ def test_cone_back_kernel_number_of_slices(num_slices):
     # rows.  The kernel and the torch function round this float32 number in different ways.  With
     # 600 rows, the weights then differ by up to about 4e-5.
     assert _rel_max(kernel_out, reference) <= 1e-4
+    # A second call adds the same values to the output, in every launch.
+    expected = 2 * kernel_out
+    _cone_back_view_batch_triton(sinogram, pixel_indices, view_params,
+                                 accumulate_into=kernel_out, **args)
+    assert torch.equal(kernel_out, expected)
 
 
 def _use_fake_gpu(monkeypatch, **properties):
@@ -355,6 +360,22 @@ def test_cone_forward_kernel_parity(geometry):
     rel = _rel_max(kernel_out, reference)
     print(f"cone forward triton parity ({geometry}): rel_max = {rel:.2e}")
     assert rel <= 1e-5
+
+
+@requires_cuda
+@pytest.mark.parametrize("num_rows", [12, 30, 60, 150])
+def test_cone_forward_kernel_number_of_rows(num_rows):
+    # The four cases use the four sizes of a program.  The volume is twice as wide as the detector.
+    # The kernel must not add the pixels that project to channels that do not exist.
+    model = _cone_model(shape=(6, num_rows, 12))
+    recon_rows, recon_cols, num_slices = model.get_params('recon_shape')
+    model.set_params(no_warning=True,
+                     recon_shape=(2 * recon_rows, 2 * recon_cols, num_slices))
+    _, pixel_indices, view_params, args = _body_inputs(model)
+    values = _voxel_values(model, pixel_indices)
+    reference = _cone_forward_view_batch(values, pixel_indices, view_params, **args)
+    kernel_out = _cone_forward_view_batch_triton(values, pixel_indices, view_params, **args)
+    assert _rel_max(kernel_out, reference) <= 1e-5
 
 
 @requires_cuda

@@ -102,6 +102,10 @@ of the sinogram for each projection.  A geometry supports this if it meets four 
 - The back kernel applies ``slice_start`` and ``band_slices`` if ``kernel_order`` is given.  This
   also holds for a geometry with ``rows_track_slices`` True.
 
+A forward kernel can also have the attribute ``_can_replace``.  It then accepts the argument
+``replace``.  If this argument is True, the kernel replaces the values in ``accumulate_into``, so
+the driver does not need to set a new sinogram to zero.
+
 A kernel is used only after two checks pass, both in ``kernel_availability.py``.  Once per
 process, a small Triton kernel is compiled and run to confirm that Triton works on the machine.
 Then, on first use, each kernel is run against its projection function on a small problem on

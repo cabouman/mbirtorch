@@ -64,13 +64,17 @@ MI200_ARCHITECTURE = 'gfx90a'
 # These three constants are for the back kernels of cone beam and multi-axis parallel beam.
 # The function _back_slice_ranges uses them.
 # One program computes at most this many slices of a pixel.  The number of GPU registers limits it.
+# This constant matters only for GPUs with 64 threads in a warp.
 BACK_BLOCK_SLICES = 512
-# The threads that run together compute at least this many adjacent slices.
+# The threads that run together compute at least this many adjacent slices.  With 8 adjacent slices,
+# the cone kernel took 33% longer for 32 slices on an H100, and 36% longer on an MI210 (2026-12-26).
 BACK_MIN_GROUP_SLICES = 16
-# This fraction of the last program's slices can be beyond the last slice of the volume.
+# This fraction of the last program's slices can be beyond the last slice of the volume.  One such
+# program is about as fast as two smaller programs (estimated from times on both GPUs, 2026-12-26).
 BACK_EMPTY_FRACTION = 0.25
 
-# One thread of the cone back kernel computes at most this many slices.
+# One thread of the cone back kernel computes at most this many slices.  With 8 slices, the kernel
+# took 29% longer for 1008 slices on an H100 (2026-12-26).
 CONE_BACK_MAX_GROUPS = 16
 CONE_BACK_NUM_WARPS = 4
 CONE_BACK_NUM_STAGES = 1
@@ -218,7 +222,8 @@ def _cone_back_kernel(n_p_ptr, centers_ptr, w_p_c_ptr, weight_scale_ptr,
             acc = acc + w_row * row_vals
 
     # If Triton knows that the slices are adjacent in the output, it gives 4 adjacent slices to
-    # each thread in the whole kernel.  This step is always 1, but Triton does not know its value.
+    # each thread in the whole kernel.  The threads of a warp then read detector rows that are far
+    # apart, and the kernel is slower.  This step is always 1, but Triton does not know its value.
     step = (row_stride > 0).to(tl.int32)
     out_ptrs = out_ptr + p_offs.to(tl.int64)[None, :, None] * band_len + l_offs * step
     if ACCUMULATE:
@@ -244,13 +249,15 @@ def _back_slice_ranges(num_slices, num_warps, max_groups):
     back kernel once for each range.
 
     One program computes ``BLOCK_P`` pixels and ``GROUPS`` groups of ``GROUP_SLICES`` adjacent
-    slices.  Large programs are the fastest.  But the last program of a range can also compute
-    slices beyond the last slice, and this work is wasted.  The function therefore uses smaller
-    programs for the last slices.
+    slices.  Each of its threads computes one pixel and one slice of every group.  The largest
+    programs that ``max_groups`` allows are the fastest.  But the last program of a range can also
+    compute slices beyond the last slice, and this work is wasted.  The function therefore uses
+    smaller programs for the last slices.
 
-    ``num_slices`` is a multiple of 16.  ``max_groups`` is the largest number of groups.  The
-    function returns a list with one entry for each range.  The entry has the first slice of the
-    range, the number of programs along the slices, and a dictionary with the three sizes.
+    ``num_slices`` is a multiple of 16.  ``num_warps`` is the number of warps of a program, and
+    ``max_groups`` is the largest number of groups.  The function returns a list with one entry for
+    each range.  The entry has the first slice of the range, the number of programs along the
+    slices, and a dictionary with the three sizes.
     """
     threads_per_warp = triton.runtime.driver.active.get_current_target().warp_size
     max_groups = min(max_groups, BACK_BLOCK_SLICES // threads_per_warp)

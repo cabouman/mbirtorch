@@ -30,7 +30,6 @@ from .triton_cone import (_COMPILED_LAUNCH_KEYS, _atomic_add, _back_slice_ranges
 
 _F32 = torch.float32
 
-# The tile constants below are the same as in the cone-beam kernels.
 MULTIAXIS_BACK_NUM_WARPS = 4
 # One thread of the back kernel computes at most this many slices.  With 16 slices, the kernel
 # is slower on an H100 (2026-12-26).
