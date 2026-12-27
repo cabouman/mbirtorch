@@ -59,14 +59,21 @@ _tl_sqrt = _tl_builtin('sqrt')
 # plain range when the installed triton has no static_range.
 _tap_range = _tl_builtin('static_range') or range
 
-# The number of GPU registers limits the tile sizes below.  The inner loop holds the
-# (BLOCK_P, BLOCK_L) accumulator and about six other tiles.
-CONE_BACK_BLOCK_P = 16
-CONE_BACK_BLOCK_L = 64
+# This is the architecture of the AMD GPUs MI210, MI250, and MI250X.
+MI200_ARCHITECTURE = 'gfx90a'
+# These three constants are for the back kernels of cone beam and multi-axis parallel beam.
+# The function _back_slice_ranges uses them.
+# One program computes at most this many slices of a pixel.  The number of GPU registers limits it.
+BACK_BLOCK_SLICES = 512
+# The threads that run together compute at least this many adjacent slices.
+BACK_MIN_GROUP_SLICES = 16
+# This fraction of the last program's slices can be beyond the last slice of the volume.
+BACK_EMPTY_FRACTION = 0.25
+
+# One thread of the cone back kernel computes at most this many slices.
+CONE_BACK_MAX_GROUPS = 16
 CONE_BACK_NUM_WARPS = 4
 CONE_BACK_NUM_STAGES = 1
-# The wrapper pads a slice range or a pixel set that is smaller than this tile size.
-CONE_BACK_MIN_TILE = 8
 # The number of views in a batch when the model's view_batch_size is None.  The calling
 # code may use a smaller batch to fit in memory.
 CONE_BACK_VIEW_CHUNK = 128
@@ -90,14 +97,14 @@ def _cone_back_kernel(n_p_ptr, centers_ptr, w_p_c_ptr, weight_scale_ptr,
                       m0_ptr, w_p_r_ptr, elevation_mag_ptr, z_offset_ptr,
                       sino_ptr, out_ptr,
                       num_views, num_pixels, num_channels, row_stride, band_len,
-                      slice_start, sino_view_stride,
+                      slice_start, first_slice, sino_view_stride,
                       delta_voxel_slice, slice_center, inv_sdd, num_rows_f,
                       DET_CHANNEL_RADIUS: tl.constexpr, DET_ROW_RADIUS: tl.constexpr,
                       FIRST_ROW: tl.constexpr,
                       COEFF_POWER: tl.constexpr, ACCUMULATE: tl.constexpr,
-                      BLOCK_P: tl.constexpr, BLOCK_L: tl.constexpr):
+                      BLOCK_P: tl.constexpr, GROUPS: tl.constexpr, GROUP_SLICES: tl.constexpr):
     """This function is the Triton back projection kernel.  Each Triton program computes
-    one block of pixels and one block of slices of the output.
+    ``BLOCK_P`` pixels and ``GROUPS`` groups of ``GROUP_SLICES`` adjacent slices of the output.
 
         out[p, l] = sum over views v, row taps tr, channel taps tc of
                     Wrow[v, p, l, tr] * Wchan[v, p, tc]
@@ -107,24 +114,32 @@ def _cone_back_kernel(n_p_ptr, centers_ptr, w_p_c_ptr, weight_scale_ptr,
     output covers a contiguous range of slices.  ``band_len`` is the number of slices in this
     range, padded by the wrapper.  The kernel masks pixel indices at or beyond ``num_pixels``.
     When ``ACCUMULATE`` is True, the kernel adds its result to the values already in ``out``.
+    One launch computes the slices of the output from ``first_slice`` on.  The size of the grid
+    sets their number.
 
     ``sino_ptr`` points to the views with shape (views, channels, ``row_stride``).  Detector
     row 0 is the row ``FIRST_ROW`` of each channel.  The rows before it and after the last
     detector row hold zeros.  A tap outside the detector rows reads one of these zeros, so the
     kernel does not test the row.
+
+    Each thread computes one pixel and one slice of every group.  Threads that run together
+    compute adjacent slices, so each of their load instructions reads adjacent detector rows.
+    These rows are in fewer cache lines than the rows of slices that are far apart.
     """
+    # The tiles have the shape (GROUPS, BLOCK_P, GROUP_SLICES).
     p_offs = tl.program_id(0) * BLOCK_P + tl.arange(0, BLOCK_P)     # (BLOCK_P,)
-    l_offs = tl.program_id(1) * BLOCK_L + tl.arange(0, BLOCK_L)     # (BLOCK_L,)
+    groups = tl.program_id(1) * GROUPS + tl.arange(0, GROUPS)       # (GROUPS,)
+    l_offs = (first_slice + groups[:, None] * GROUP_SLICES
+              + tl.arange(0, GROUP_SLICES)[None, :])[:, None, :]    # (GROUPS, 1, GROUP_SLICES)
     p_mask = p_offs < num_pixels
-    l_mask = l_offs < band_len
-    tile_mask = p_mask[:, None] & l_mask[None, :]
+    tile_mask = p_mask[None, :, None] & (l_offs < band_len)
 
     # k is the slice index of each output column in the full volume.  The row map and z
     # are computed from slice 0 of the full volume, so a slice range only limits k.
-    k = (slice_start + l_offs).to(tl.float32)                       # (BLOCK_L,)
-    z_at_k = delta_voxel_slice * (k - slice_center)                 # (BLOCK_L,)
+    k = (slice_start + l_offs).to(tl.float32)
+    z_at_k = delta_voxel_slice * (k - slice_center)
 
-    acc = tl.zeros((BLOCK_P, BLOCK_L), dtype=tl.float32)
+    acc = tl.zeros((GROUPS, BLOCK_P, GROUP_SLICES), dtype=tl.float32)
     for v in range(num_views):
         # These indices fit in int32, because the wrapper calls check_int32_indices.
         pix_base = v * num_pixels + p_offs
@@ -140,7 +155,7 @@ def _cone_back_kernel(n_p_ptr, centers_ptr, w_p_c_ptr, weight_scale_ptr,
 
         # m is the detector row of slice k.  inv_cos_phi is the cone angle factor, computed
         # from the tangent of the elevation angle, elevation_mag * z / source_detector_dist.
-        m = m0[:, None] + w_p_r[:, None] * k[None, :]        # (BLOCK_P, BLOCK_L)
+        m = m0[None, :, None] + w_p_r[None, :, None] * k
         m_center = _tl_floor(m + 0.5)                        # Ties carry zero weight.
         # The center is clamped so that every row tap stays within the rows of its channel.  The
         # clamp comes before the integer conversion, because conversion from float to int is
@@ -149,19 +164,19 @@ def _cone_back_kernel(n_p_ptr, centers_ptr, w_p_c_ptr, weight_scale_ptr,
                               num_rows_f + DET_ROW_RADIUS)
         m_dist = m - m_center
         center_row = m_center.to(tl.int32)
-        v_det = elevation_mag[:, None] * (z_at_k[None, :] + z_offset)
+        v_det = elevation_mag[None, :, None] * (z_at_k + z_offset)
         inv_cos_phi = _tl_sqrt(1.0 + (v_det * inv_sdd) * (v_det * inv_sdd))
-        l_max_r = tl.minimum(w_p_r, 1.0)[:, None]
+        l_max_r = tl.minimum(w_p_r, 1.0)[None, :, None]
         sino_view_ptr = sino_ptr + v * sino_view_stride
 
         for tr in _tap_range(-DET_ROW_RADIUS, DET_ROW_RADIUS + 1):
-            w_row = tl.maximum((w_p_r[:, None] + 1.0) / 2.0 - _tl_abs(m_dist - tr), 0.0)
+            w_row = tl.maximum((w_p_r[None, :, None] + 1.0) / 2.0 - _tl_abs(m_dist - tr), 0.0)
             # coeff_power must be applied after the cone angle factor.
             w_row = tl.minimum(w_row, l_max_r) * inv_cos_phi
             if COEFF_POWER == 2:
                 w_row = w_row * w_row
 
-            row_vals = tl.zeros((BLOCK_P, BLOCK_L), dtype=tl.float32)
+            row_vals = tl.zeros((GROUPS, BLOCK_P, GROUP_SLICES), dtype=tl.float32)
             for tc in _tap_range(0, 2 * DET_CHANNEL_RADIUS + 1):
                 # The weight is zero where the tap is outside the detector.  Then the
                 # index is clamped into range.
@@ -177,12 +192,15 @@ def _cone_back_kernel(n_p_ptr, centers_ptr, w_p_c_ptr, weight_scale_ptr,
                 # The views have the channel axis before the row axis.  The row axis is
                 # contiguous, so each tile reads nearly consecutive addresses.
                 chan_ptr = sino_view_ptr + n_chan * row_stride
-                vals = tl.load((chan_ptr[:, None] + center_row) + (FIRST_ROW + tr),
-                               mask=tile_mask, other=0.0)
-                row_vals = row_vals + w_chan[:, None] * vals
+                # The clamps keep every address inside the sinogram, so this load needs no mask.
+                vals = tl.load((chan_ptr[None, :, None] + center_row) + (FIRST_ROW + tr))
+                row_vals = row_vals + w_chan[None, :, None] * vals
             acc = acc + w_row * row_vals
 
-    out_ptrs = out_ptr + p_offs.to(tl.int64)[:, None] * band_len + l_offs[None, :]
+    # If Triton knows that the slices are adjacent in the output, it gives 4 adjacent slices to
+    # each thread in the whole kernel.  This step is always 1, but Triton does not know its value.
+    step = (row_stride > 0).to(tl.int32)
+    out_ptrs = out_ptr + p_offs.to(tl.int64)[None, :, None] * band_len + l_offs * step
     if ACCUMULATE:
         # This float32 sum equals torch's add_ of the stored array and this result.
         acc = tl.load(out_ptrs, mask=tile_mask, other=0.0) + acc
@@ -199,6 +217,36 @@ def _tile_size(cap, extent, min_tile):
     than ``min_tile``.
     """
     return max(int(min_tile), min(int(cap), _next_pow2(extent)))
+
+
+def _back_slice_ranges(num_slices, num_warps, max_groups):
+    """This function divides the slices of a back projection into ranges.  A wrapper launches the
+    back kernel once for each range.
+
+    One program computes ``BLOCK_P`` pixels and ``GROUPS`` groups of ``GROUP_SLICES`` adjacent
+    slices.  Large programs are the fastest.  But the last program of a range can also compute
+    slices beyond the last slice, and this work is wasted.  The function therefore uses smaller
+    programs for the last slices.
+
+    ``num_slices`` is a multiple of 16.  ``max_groups`` is the largest number of groups.  The
+    function returns a list with one entry for each range.  The entry has the first slice of the
+    range, the number of programs along the slices, and a dictionary with the three sizes.
+    """
+    threads_per_warp = triton.runtime.driver.active.get_current_target().warp_size
+    max_groups = min(max_groups, BACK_BLOCK_SLICES // threads_per_warp)
+    block_slices = max_groups * threads_per_warp
+    ranges, first_slice = [], 0
+    while first_slice < num_slices:
+        num_programs = int((num_slices - first_slice) / block_slices + BACK_EMPTY_FRACTION)
+        if num_programs > 0:
+            groups = min(max_groups, block_slices // BACK_MIN_GROUP_SLICES)
+            group_slices = block_slices // groups
+            block_p = num_warps * threads_per_warp // group_slices
+            ranges.append((first_slice, num_programs,
+                           dict(BLOCK_P=block_p, GROUPS=groups, GROUP_SLICES=group_slices)))
+            first_slice += num_programs * block_slices
+        block_slices //= 2
+    return ranges
 
 
 def _cone_kernel_order(num_rows, num_channels, det_row_radius):
@@ -307,13 +355,11 @@ def _cone_back_view_batch_triton(sino_batch, pixel_indices, view_params_batch,
     out = target if target is not None else torch.empty(
         (num_pixels, launch_band), dtype=_F32, device=sino_batch.device)
 
-    block_p = _tile_size(CONE_BACK_BLOCK_P, num_pixels, CONE_BACK_MIN_TILE)
-    block_l = _tile_size(CONE_BACK_BLOCK_L, launch_band, CONE_BACK_MIN_TILE)
-    grid = (-(-num_pixels // block_p), -(-launch_band // block_l))
     inv_sdd = (0.0 if math.isinf(float(source_detector_dist))
                else 1.0 / float(source_detector_dist))
+    # The number of slices, launch_band, also sets the sizes of the programs.
     launch_key = ('back', sino_batch.device.index, int(det_channel_radius),
-                  int(det_row_radius), int(coeff_power), target is not None, block_p, block_l,
+                  int(det_row_radius), int(coeff_power), target is not None,
                   int(num_views), int(num_pixels), int(num_channels),
                   kernel_order.stored_rows, launch_band, int(slice_start))
     first_launch = launch_key not in _COMPILED_LAUNCH_KEYS
@@ -321,19 +367,20 @@ def _cone_back_view_batch_triton(sino_batch, pixel_indices, view_params_batch,
     # A Triton launch runs on the current CUDA device of the thread, which is device 0 in a
     # worker thread.  The device context makes the launch run on the device of the tensors.
     with torch.cuda.device(sino_batch.device), compile_lock:
-        _cone_back_kernel[grid](
-            *contract, sino_t, out,
-            int(num_views), int(num_pixels), int(num_channels),
-            kernel_order.stored_rows, launch_band, int(slice_start),
-            int(num_channels) * kernel_order.stored_rows,
-            float(delta_voxel_slice), (int(num_slices) - 1) / 2.0, inv_sdd,
-            float(num_rows_r),
-            DET_CHANNEL_RADIUS=int(det_channel_radius),
-            DET_ROW_RADIUS=int(det_row_radius), FIRST_ROW=kernel_order.first_row,
-            COEFF_POWER=int(coeff_power),
-            ACCUMULATE=target is not None,
-            BLOCK_P=block_p, BLOCK_L=block_l,
-            num_warps=CONE_BACK_NUM_WARPS, num_stages=CONE_BACK_NUM_STAGES)
+        for first_slice, num_programs, sizes in _back_slice_ranges(
+                launch_band, CONE_BACK_NUM_WARPS, CONE_BACK_MAX_GROUPS):
+            _cone_back_kernel[-(-num_pixels // sizes['BLOCK_P']), num_programs](
+                *contract, sino_t, out,
+                int(num_views), int(num_pixels), int(num_channels),
+                kernel_order.stored_rows, launch_band, int(slice_start), first_slice,
+                int(num_channels) * kernel_order.stored_rows,
+                float(delta_voxel_slice), (int(num_slices) - 1) / 2.0, inv_sdd,
+                float(num_rows_r),
+                DET_CHANNEL_RADIUS=int(det_channel_radius),
+                DET_ROW_RADIUS=int(det_row_radius), FIRST_ROW=kernel_order.first_row,
+                COEFF_POWER=int(coeff_power),
+                ACCUMULATE=target is not None, **sizes,
+                num_warps=CONE_BACK_NUM_WARPS, num_stages=CONE_BACK_NUM_STAGES)
     _COMPILED_LAUNCH_KEYS.add(launch_key)
     if target is not None:
         return accumulate_into
@@ -385,6 +432,54 @@ def _cone_back_view_peak_bytes(num_pixels, num_band_rows, args):
 _cone_back_view_batch_triton._view_peak_bytes = _cone_back_view_peak_bytes
 
 
+def _use_add_assembly():
+    """This function returns True on AMD GPUs of the MI200 series.  Triton 3.8 and 3.9 compile an
+    atomic addition to a loop for these GPUs.  The forward kernels for cone beam and multi-axis
+    parallel beam use an assembly instruction instead.
+
+    The forward kernel for ordinary parallel beam has few atomic additions.  With the assembly
+    instruction, it took up to 6% longer on an MI210 (2026-12-26).
+    """
+    return triton.runtime.driver.active.get_current_target().arch == MI200_ARCHITECTURE
+
+
+def _forward_tile_size(cap, extent, min_tile):
+    """This function returns the tile size of a forward kernel for an axis of length ``extent``.
+
+    With the assembly instruction, the tile size is always ``cap``.  A smaller tile can have fewer
+    values than a program has threads.  Several threads would then add the same value.
+    """
+    return int(cap) if _use_add_assembly() else _tile_size(cap, extent, min_tile)
+
+
+@_jit
+def _atomic_add(pointers, values, mask, ADD_ASSEMBLY: tl.constexpr):
+    """This function adds ``values`` to the float32 numbers at ``pointers`` where ``mask`` is True.
+
+    Several Triton programs can add to the same number at the same time.  If ``ADD_ASSEMBLY`` is
+    True, the function uses an instruction of AMD GPUs that Triton does not use.  This instruction
+    needs an array in the GPU's own memory, where PyTorch stores its tensors.  It also needs at
+    least as many values as the program has threads (see ``_forward_tile_size``).
+    """
+    if ADD_ASSEMBLY:
+        # The first two lines turn off the threads whose mask is False.  The last line turns
+        # them on again.
+        tl.inline_asm_elementwise(
+            asm="v_cmp_ne_u32_e32 vcc, 0, $3\n"
+                "s_and_saveexec_b64 $0, vcc\n"
+                "global_atomic_add_f32 $1, $2, off\n"
+                "s_mov_b64 exec, $0",
+            constraints="=&s,v,v,v,~{vcc},~{scc},~{memory}",
+            args=[pointers.to(tl.int64), values, mask.to(tl.int32)],
+            dtype=tl.int64, is_pure=False, pack=1)
+    else:
+        # Relaxed ordering is enough, because no program reads the output while the kernel
+        # runs.  The default ordering, acq_rel, also orders each add against the other
+        # memory accesses.  Relaxed ordering made the cone kernel 1.7 times as fast on an H100
+        # under Triton 3.8 and 3.9 (2026-11-27).
+        tl.atomic_add(pointers, values, sem="relaxed", mask=mask)
+
+
 @_jit
 def _cone_forward_kernel(n_p_ptr, centers_ptr, w_p_c_ptr, weight_scale_ptr,
                          m0_ptr, w_p_r_ptr, elevation_mag_ptr, z_offset_ptr,
@@ -395,7 +490,8 @@ def _cone_forward_kernel(n_p_ptr, centers_ptr, w_p_c_ptr, weight_scale_ptr,
                          k_center_lo, k_center_hi,
                          DET_CHANNEL_RADIUS: tl.constexpr,
                          VOX_SLICE_RADIUS: tl.constexpr, VIEW_GROUP: tl.constexpr,
-                         BLOCK_P: tl.constexpr, BLOCK_R: tl.constexpr):
+                         BLOCK_P: tl.constexpr, BLOCK_R: tl.constexpr,
+                         ADD_ASSEMBLY: tl.constexpr):
     """This function is the Triton forward projection kernel.  Each Triton program computes
     one block of pixels and one view.  It computes all detector rows, ``BLOCK_R`` at a time.
 
@@ -486,13 +582,9 @@ def _cone_forward_kernel(n_p_ptr, centers_ptr, w_p_c_ptr, weight_scale_ptr,
             w_chan = tl.minimum(w_chan, tl.minimum(w_p_c, 1.0)) * weight_scale
             n_chan = tl.minimum(tl.maximum(n_tap, 0), num_channels - 1)
             out_ptrs = (out_view_ptr + n_chan * row_stride)[:, None] + r_offs[None, :]
-            # Relaxed ordering is enough, because no program reads the output while the kernel
-            # runs.  The default ordering, acq_rel, also orders each add against the other
-            # memory accesses.  Relaxed ordering made this kernel 1.7 times as fast on an H100
-            # under Triton 3.8 and 3.9 (2026-11-27).
-            tl.atomic_add(out_ptrs, w_chan[:, None] * det_col, sem="relaxed",
-                          mask=tile_mask & ((n_tap >= 0) & (n_tap < num_channels)
-                                            & (w_chan > 0.0))[:, None])
+            _atomic_add(out_ptrs, w_chan[:, None] * det_col,
+                        tile_mask & ((n_tap >= 0) & (n_tap < num_channels)
+                                     & (w_chan > 0.0))[:, None], ADD_ASSEMBLY)
 
 
 @torch.compiler.disable
@@ -553,8 +645,8 @@ def _cone_forward_view_batch_triton(values, pixel_indices, view_params_batch,
     out_view_stride, row_stride, _ = out.stride()
     check_int32_indices(num_views, num_pixels, out_view_stride)
 
-    block_p = _tile_size(CONE_FWD_BLOCK_P, num_pixels, CONE_FWD_MIN_TILE)
-    block_r = _tile_size(CONE_FWD_BLOCK_R, launch_rows, CONE_FWD_MIN_TILE)
+    block_p = _forward_tile_size(CONE_FWD_BLOCK_P, num_pixels, CONE_FWD_MIN_TILE)
+    block_r = _forward_tile_size(CONE_FWD_BLOCK_R, launch_rows, CONE_FWD_MIN_TILE)
     grid = (-(-num_pixels // block_p) * CONE_FWD_VIEW_GROUP,
             -(-num_views // CONE_FWD_VIEW_GROUP))
     inv_sdd = (0.0 if math.isinf(float(source_detector_dist))
@@ -581,6 +673,7 @@ def _cone_forward_view_batch_triton(values, pixel_indices, view_params_batch,
             k_center_lo, k_center_hi,
             DET_CHANNEL_RADIUS=int(det_channel_radius), VOX_SLICE_RADIUS=slice_radius,
             VIEW_GROUP=CONE_FWD_VIEW_GROUP, BLOCK_P=block_p, BLOCK_R=block_r,
+            ADD_ASSEMBLY=_use_add_assembly(),
             num_warps=CONE_FWD_NUM_WARPS, num_stages=CONE_FWD_NUM_STAGES)
     _COMPILED_LAUNCH_KEYS.add(launch_key)
     if accumulate_into is not None:
