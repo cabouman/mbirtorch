@@ -73,9 +73,9 @@ BACK_MIN_GROUP_SLICES = 16
 # program is about as fast as two smaller programs (estimated from times on both GPUs, 2026-12-26).
 BACK_EMPTY_FRACTION = 0.25
 # If a footprint has more than 3 channels or more than 3 rows, one thread computes several slices
-# only if it loads at most this many values from each view.  With more values, the kernel needs too
-# many registers.  For voxels of twice the default size, 16 slices per thread took 83% longer than 2
-# on an H100 (2026-12-27).
+# only if it loads at most this many values from each view.  With more values, most kernels took
+# longer on an H100 and on an MI210.  For voxels of twice the default size, 16 slices per thread
+# took 83% longer than 2 on an H100 (2026-12-27).
 BACK_MAX_LOADS = 72
 # If a launch computes fewer voxels than this number, the GPU runs most of the programs at the same
 # time.  Small programs are then faster than large ones, and one launch is faster than several.  Of
