@@ -220,6 +220,11 @@ class KernelOrder:
         return torch.zeros((int(num_views), self.num_channels, self.stored_rows), dtype=_F32,
                            device=device)
 
+    def empty(self, num_views, device):
+        """This method returns a sinogram in this order whose values are not set."""
+        return torch.empty((int(num_views), self.num_channels, self.stored_rows), dtype=_F32,
+                           device=device)
+
     def stored(self, sinogram):
         """This method returns a sinogram in this order.  ``sinogram`` has the shape
         (views, rows, channels).
@@ -236,8 +241,7 @@ class KernelOrder:
             raise ValueError(
                 f'The sinogram or weights array has the shape {tuple(sinogram.shape)}, but the '
                 f'model expects (views, {self.num_rows}, {self.num_channels}).')
-        stored = torch.empty((sinogram.shape[0], self.num_channels, self.stored_rows), dtype=_F32,
-                             device=sinogram.device)
+        stored = self.empty(sinogram.shape[0], sinogram.device)
         for rows in self.rows_of_zeros(stored):
             rows.zero_()
         self.usual_view(stored).copy_(sinogram)
@@ -455,8 +459,13 @@ class Projectors:
         # With accumulate_into, every batch is added, including the first, because the block
         # already holds the results of earlier calls.
         adding = out is not None
+        extra = {}
         if kernel_order is not None:
-            if out is None:
+            if out is None and getattr(fwd_body, '_can_replace', False):
+                # The kernel writes every value of a new output, so the output needs no zeros.
+                out = kernel_order.empty(v1 - v0, band_values.device)
+                extra = {'replace': True}
+            elif out is None:
                 out = kernel_order.zeros(v1 - v0, band_values.device)
             # The whole output exists while each batch computes its geometry arrays.  Batches of
             # equal size keep the largest of these arrays small.
@@ -468,7 +477,7 @@ class Projectors:
                 fwd_body(band_values, pixel_indices, view_params_batch,
                          slice_start=slice_start, plan=plan,
                          accumulate_into=out[v - v0:v - v0 + view_params_batch.shape[0]],
-                         kernel_order=kernel_order, **args)
+                         kernel_order=kernel_order, **extra, **args)
                 continue
             block = fwd_body(
                 band_values, pixel_indices, view_params_batch,

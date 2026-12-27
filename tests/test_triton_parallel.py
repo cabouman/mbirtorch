@@ -24,8 +24,10 @@ alone.  The tolerances stay at the design's figures (rel 1e-5 on the gradient
 path, 1e-4 at coeff_power 2) because what a value gate must catch is a
 miscompile, not a ULP.
 
-The forward kernel scatters with float atomics, so its sums are reordered from
-launch to launch and it is not bit-reproducible; 1e-5 covers that too.
+The forward kernel that loops over the taps scatters with float atomics, so its
+sums are reordered from launch to launch and it is not bit-reproducible; 1e-5
+covers that too.  The forward kernel that sorts the pixels, which is the
+default, uses no atomics and gives the same bits in every launch.
 
 Every test here launches a kernel, so every one of them needs CUDA and skips
 without it.
@@ -43,8 +45,8 @@ from mbirtorch.triton_parallel import (PARALLEL_BACK_BLOCK_P,
                                        PARALLEL_BACK_BLOCK_R,
                                        PARALLEL_FWD_BLOCK_P,
                                        PARALLEL_FWD_BLOCK_R,
-                                       PARALLEL_SORTED_VIEW_CHUNK,
-                                       PARALLEL_SORTED_WINDOW,
+                                       PARALLEL_SORTED_BLOCK_C,
+                                       PARALLEL_SORTED_VIEW_GROUP,
                                        _parallel_back_view_batch_triton,
                                        _parallel_forward_view_batch_triton,
                                        _parallel_kernel_order)
@@ -298,14 +300,16 @@ def test_parallel_kernel_pair_adjointness():
 
 
 @requires_cuda
+@pytest.mark.parametrize("sorted_forward", ["0", "1"])
 @pytest.mark.parametrize("num_pixels", [1, 3 * PARALLEL_FWD_BLOCK_P + 7])
-def test_parallel_forward_kernel_pixel_padding(num_pixels):
+def test_parallel_forward_kernel_pixel_padding(num_pixels, sorted_forward, monkeypatch):
     # Poison the padding: a pixel count that is not a multiple of the kernel's
     # pixel tile pads the last block with lanes whose atomics must be masked
     # off entirely.  Two independent statements of that -- parity against the
     # torch body, and additivity over a pixel SPLIT (the forward sums all
     # pixels into one sinogram, so a subset's output is a partial sum, and the
     # two parts must reassemble the whole however the blocks were padded).
+    monkeypatch.setenv("MBIRTORCH_SORTED_FORWARD", sorted_forward)
     model = _parallel_model()
     _, pixel_indices, view_params, args = _body_inputs(model)
     values = _voxel_values(model, pixel_indices)
@@ -417,69 +421,61 @@ def test_parallel_forward_kernels_add_into_a_stored_sinogram(sorted_forward, mon
                                             **args)
     assert _rel_max(kernel_order.usual_view(stored), 2 * expected) <= 1e-5
     assert not any(rows.any() for rows in kernel_order.rows_of_zeros(stored))
+    # With replace=True, the kernel writes every value, also in the rows outside the detector.
+    stored.fill_(float("nan"))
+    _parallel_forward_view_batch_triton(values, pixel_indices, view_params, replace=True,
+                                        accumulate_into=stored, kernel_order=kernel_order, **args)
+    assert _rel_max(kernel_order.usual_view(stored), expected) <= 1e-5
+    assert not any(rows.any() for rows in kernel_order.rows_of_zeros(stored))
 
 
-# ── the sorted-contraction forward route ─────────────────────────
-# The wrapper routes through the sorted kernel by default, so every forward
-# gate above already exercises it; this test pins the pieces the default
-# path cannot reach on the small shapes -- the two kernels against each
-# other, the sparse-set fallback, the view-chunk tail.
+# ── the forward kernel that sorts the pixels by channel ─────────
+# This kernel is the default, so every forward test above already uses it.  The tests below reach
+# the cases that the small shapes do not reach.
 
 
 @requires_cuda
-@pytest.mark.parametrize("case", ["tap_vs_sorted", "sparse_pixels",
-                                  "view_chunk_tail"])
-def test_parallel_forward_sorted_route(case, monkeypatch):
-    """Three statements about the sorted forward route.
-
-    tap_vs_sorted: the two routes compute the same sums in a different order,
-    so they gate against each other at the same figure the kernels gate
-    against their torch bodies.
-
-    sparse_pixels: a sparse pixel set is the ordinary way a SORTED tile's
-    channel span exceeds the window.  The small parity shapes never reach it
-    (their whole detector is narrower than the window), so this shape is wide
-    (64 channels) and the set keeps every 103rd pixel.  The sorted 32-pixel
-    tile then spans most of the detector, the kernel takes its per-tap
-    fallback, and the values must still match the torch body.
-
-    view_chunk_tail: 21 views is one full 16-view chunk plus a 5-view tail, so
-    the tail chunk's clamped iterations run and must write nothing; a defect
-    there double-counts the last view and fails the parity by orders.
-    """
-    if case == "tap_vs_sorted":
-        model = _parallel_model()
-        _, pixel_indices, view_params, args = _body_inputs(model)
-        values = _voxel_values(model, pixel_indices)
-        monkeypatch.setenv("MBIRTORCH_SORTED_FORWARD", "0")
-        tap_out = _parallel_forward_view_batch_triton(values, pixel_indices,
-                                                      view_params, **args)
-        monkeypatch.setenv("MBIRTORCH_SORTED_FORWARD", "1")
-        sorted_out = _parallel_forward_view_batch_triton(values, pixel_indices,
-                                                         view_params, **args)
-        assert sorted_out.shape == tap_out.shape
-        assert bool(sorted_out.isfinite().all())
-        rel = _rel_max(sorted_out, tap_out)
-        print(f"sorted vs tap forward kernels: rel_max = {rel:.2e}")
-        assert rel <= 1e-5
-        return
-
-    if case == "sparse_pixels":
-        model = _parallel_model(shape=(6, 12, 64))
-        _, pixel_indices, view_params, args = _body_inputs(model)
-        pixel_indices = pixel_indices[::103].contiguous()
-        assert int(pixel_indices.shape[0]) > PARALLEL_SORTED_WINDOW
-    else:
-        assert 21 % PARALLEL_SORTED_VIEW_CHUNK != 0
-        model = _parallel_model(shape=(21, 12, 12))
-        _, pixel_indices, view_params, args = _body_inputs(model)
+def test_sorted_and_tap_forward_kernels_agree(monkeypatch):
+    model = _parallel_model()
+    _, pixel_indices, view_params, args = _body_inputs(model)
     values = _voxel_values(model, pixel_indices)
-    reference = _parallel_forward_view_batch(values, pixel_indices,
-                                             view_params, **args)
-    kernel_out = _parallel_forward_view_batch_triton(values, pixel_indices,
-                                                     view_params, **args)
+    outputs = []
+    for sorted_forward in ("0", "1"):
+        monkeypatch.setenv("MBIRTORCH_SORTED_FORWARD", sorted_forward)
+        outputs.append(_parallel_forward_view_batch_triton(values, pixel_indices, view_params,
+                                                           **args))
+    assert _rel_max(outputs[1], outputs[0]) <= 1e-5
+
+
+@requires_cuda
+@pytest.mark.parametrize("case", ["empty_channels", "wide_voxels", "pixels_outside_detector",
+                                  "last_group_of_views"])
+def test_sorted_forward_kernel_with_several_blocks_of_channels(case):
+    """In every case, the detector has more channels than one program computes, and the last program
+    has fewer channels than the others.
+
+    empty_channels: The projection has so few pixels that no pixel projects to most of the channels.
+    wide_voxels: Each voxel can project to five channels, so the programs share more pixels.
+    pixels_outside_detector: The detector does not cover the volume.  Some pixels project to no
+    channel, and others project only to the first or the last channel.
+    last_group_of_views: The number of views is not a multiple of the group size.
+    """
+    channels, views = 3 * PARALLEL_SORTED_BLOCK_C + 5, 6
+    if case == "last_group_of_views":
+        views = PARALLEL_SORTED_VIEW_GROUP + 3
+    model = _parallel_model(shape=(views, 12, channels),
+                            row_aspect=3.0 if case == "wide_voxels" else 1.0)
+    if case == "pixels_outside_detector":
+        model.set_params(no_warning=True, det_channel_offset=0.4 * channels)
+    _, pixel_indices, view_params, args = _body_inputs(model)
+    assert args["det_channel_radius"] == (2 if case == "wide_voxels" else 1)
+    if case == "empty_channels":
+        pixel_indices = pixel_indices[::103].contiguous()
+    values = _voxel_values(model, pixel_indices)
+    reference = _parallel_forward_view_batch(values, pixel_indices, view_params, **args)
+    kernel_out = _parallel_forward_view_batch_triton(values, pixel_indices, view_params, **args)
     assert kernel_out.shape == reference.shape
-    assert bool(kernel_out.isfinite().all())
-    rel = _rel_max(kernel_out, reference)
-    print(f"sorted forward route ({case}): rel_max = {rel:.2e}")
-    assert rel <= 1e-5
+    assert _rel_max(kernel_out, reference) <= 1e-5
+    # The kernel uses no atomic additions, so a second launch gives the same bits.
+    again = _parallel_forward_view_batch_triton(values, pixel_indices, view_params, **args)
+    assert torch.equal(again, kernel_out)
