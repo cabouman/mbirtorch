@@ -94,8 +94,9 @@ CONE_BACK_NUM_STAGES = 1
 # can then use up to 168 registers, so the kernel starts more loads before it waits for their
 # values.  This value was the fastest one from 1 to 4 on an MI210 (2026-12-27).
 CONE_BACK_MI200_WAVES_PER_EU = 3
-# Programs with fewer groups of slices do not need the additional registers.  With this option, a
-# program of 16 slices took 12% longer on an MI210 (2026-12-27).
+# Programs with fewer groups of slices do not use this option.  With it, the back projection of 16
+# slices on an MI210 took 12% longer for one subset of the pixels, and 21% less time for all pixels
+# (2026-12-27).
 CONE_BACK_MI200_MIN_GROUPS = 2
 # The number of views in a batch when the model's view_batch_size is None.  The calling
 # code may use a smaller batch to fit in memory.
