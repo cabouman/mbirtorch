@@ -327,6 +327,25 @@ def test_cone_forward_kernel_parity(geometry):
 
 
 @requires_cuda
+def test_cone_kernels_with_pixels_behind_the_source():
+    # The source is 2.75 from the axis, and the corner pixels are 2.83 from it.  In the views at 45
+    # degrees, one corner is therefore behind the source.  Its weights in the channel direction are
+    # negative, and the kernels must use them as the torch functions do.
+    model = _cone_model(shape=(8, 6, 7))
+    model.set_params(no_warning=True, source_iso_dist=2.75, source_detector_dist=3.0,
+                     delta_voxel=1.0, recon_shape=(5, 5, 5))
+    sinogram, _, view_params, args = _body_inputs(model)
+    pixel_indices = torch.arange(25, device=sinogram.device)
+    values = _voxel_values(model, pixel_indices)
+    for torch_function, kernel_function, inputs in (
+            (_cone_back_view_batch, _cone_back_view_batch_triton, sinogram),
+            (_cone_forward_view_batch, _cone_forward_view_batch_triton, values)):
+        reference = torch_function(inputs, pixel_indices, view_params, **args)
+        kernel_out = kernel_function(inputs, pixel_indices, view_params, **args)
+        assert _rel_max(kernel_out, reference) <= 1e-5
+
+
+@requires_cuda
 @pytest.mark.parametrize("num_pixels", [1, 3 * CONE_FWD_BLOCK_P + 7])
 def test_cone_forward_kernel_pixel_padding(num_pixels):
     # Poison the padding: a pixel count that is not a multiple of the kernel's

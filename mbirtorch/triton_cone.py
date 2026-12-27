@@ -198,7 +198,7 @@ def _cone_back_kernel(n_p_ptr, centers_ptr, w_p_c_ptr, weight_scale_ptr,
                 if COEFF_POWER == 2:
                     w_chan = w_chan * w_chan
                 if REUSE_CENTER:
-                    n_chan = tl.where(w_chan > 0.0, n_tap, center_chan)
+                    n_chan = tl.where(w_chan != 0.0, n_tap, center_chan)
                 else:
                     n_chan = tl.minimum(tl.maximum(n_tap, 0), num_channels - 1)
                 # The views have the channel axis before the row axis.  The row axis is
@@ -605,7 +605,7 @@ def _cone_forward_kernel(n_p_ptr, centers_ptr, w_p_c_ptr, weight_scale_ptr,
             out_ptrs = (out_view_ptr + n_chan * row_stride)[:, None] + r_offs[None, :]
             _atomic_add(out_ptrs, w_chan[:, None] * det_col,
                         tile_mask & ((n_tap >= 0) & (n_tap < num_channels)
-                                     & (w_chan > 0.0))[:, None], ADD_ASSEMBLY)
+                                     & (w_chan != 0.0))[:, None], ADD_ASSEMBLY)
 
 
 @torch.compiler.disable
