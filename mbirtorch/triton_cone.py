@@ -74,9 +74,13 @@ BACK_EMPTY_FRACTION = 0.25
 CONE_BACK_MAX_GROUPS = 16
 CONE_BACK_NUM_WARPS = 4
 CONE_BACK_NUM_STAGES = 1
-# On the MI200 series, at most this many warps run on one SIMD unit at the same time.  Each warp can
-# then use more registers, so the kernel starts more loads before it waits for their values.
+# On the MI200 series, the compiler plans for exactly this many warps on one SIMD unit.  Each warp
+# can then use up to 168 registers, so the kernel starts more loads before it waits for their
+# values.  This value was the fastest one from 1 to 4 on an MI210 (2026-12-27).
 CONE_BACK_MI200_WAVES_PER_EU = 3
+# Programs with fewer groups of slices do not need the additional registers.  With this option, a
+# program of 16 slices took 12% longer on an MI210 (2026-12-27).
+CONE_BACK_MI200_MIN_GROUPS = 4
 # The number of views in a batch when the model's view_batch_size is None.  The calling
 # code may use a smaller batch to fit in memory.
 CONE_BACK_VIEW_CHUNK = 128
@@ -380,10 +384,15 @@ def _cone_back_view_batch_triton(sino_batch, pixel_indices, view_params_batch,
     # worker thread.  The device context makes the launch run on the device of the tensors.
     with torch.cuda.device(sino_batch.device), compile_lock:
         on_mi200 = _is_mi200()
-        # Triton accepts this option only for AMD GPUs.
-        options = {'waves_per_eu': CONE_BACK_MI200_WAVES_PER_EU} if on_mi200 else {}
+        # With more taps, the kernel needs more registers than waves_per_eu allows.  It would then
+        # store some values in GPU memory.
+        few_taps = int(det_channel_radius) <= 1 and int(det_row_radius) <= 1
         for first_slice, num_programs, sizes in _back_slice_ranges(
                 launch_band, CONE_BACK_NUM_WARPS, CONE_BACK_MAX_GROUPS):
+            options = {}
+            if on_mi200 and few_taps and sizes['GROUPS'] >= CONE_BACK_MI200_MIN_GROUPS:
+                # Triton accepts this option only for AMD GPUs.
+                options['waves_per_eu'] = CONE_BACK_MI200_WAVES_PER_EU
             _cone_back_kernel[-(-num_pixels // sizes['BLOCK_P']), num_programs](
                 *contract, sino_t, out,
                 int(num_views), int(num_pixels), int(num_channels),
