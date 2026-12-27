@@ -457,8 +457,7 @@ def _use_add_assembly():
     atomic addition to a loop for these GPUs.  The forward kernels for cone beam and multi-axis
     parallel beam use an assembly instruction instead.
 
-    The forward kernel for ordinary parallel beam has few atomic additions.  With the assembly
-    instruction, it took up to 6% longer on an MI210 (2026-12-26).
+    The default forward kernel for ordinary parallel beam needs no atomic additions.
     """
     return _is_mi200()
 

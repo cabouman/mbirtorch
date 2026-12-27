@@ -51,6 +51,10 @@ PARALLEL_SORTED_NUM_WARPS = 1
 PARALLEL_SORTED_NUM_STAGES = 1
 # This is the smallest number of rows of one program.
 PARALLEL_SORTED_MIN_R = 16
+# With at most FEW_ROWS rows, a program reads FEW_ROWS_BLOCK_P pixels at once.  One pixel at a time
+# would give its threads too little work.
+PARALLEL_SORTED_FEW_ROWS = 64
+PARALLEL_SORTED_FEW_ROWS_BLOCK_P = 16
 # Successive programs compute the same channels in this number of neighboring views.  They read many
 # of the same voxels at about the same time, so the L2 cache can serve them.
 PARALLEL_SORTED_VIEW_GROUP = 8
@@ -357,20 +361,21 @@ def _parallel_forward_kernel(n_p_ptr, centers_ptr, w_p_c_ptr,
 
 
 @_jit
-def _add_to_channels(sums, vals, distance, w_p_c, DET_CHANNEL_RADIUS: tl.constexpr):
-    """This function adds the voxels of one pixel to the sums of neighboring channels.
+def _add_to_channels(sums, vals, distances, w_p_c, DET_CHANNEL_RADIUS: tl.constexpr):
+    """This function adds the voxels of several pixels to the sums of neighboring channels.
 
     ``sums`` is a tuple with one tensor for each channel from ``center - DET_CHANNEL_RADIUS`` to
-    ``center + DET_CHANNEL_RADIUS``.  ``distance`` is the position of the pixel minus ``center``.
-    The function returns the new tuple.
+    ``center + DET_CHANNEL_RADIUS``.  ``vals`` has the shape (pixels, rows).  ``distances`` holds
+    the position of each pixel minus ``center``.  The function returns the new tuple.
     """
     clip = tl.minimum(w_p_c, 1.0)
     new_sums = ()
     for tc in _tap_range(0, 2 * DET_CHANNEL_RADIUS + 1):
         # The weights use the same trapezoid formula as the back projection.
         w_chan = tl.maximum((w_p_c + 1.0) / 2.0
-                            - _tl_abs(distance - (tc - DET_CHANNEL_RADIUS)), 0.0)
-        new_sums = new_sums + (sums[tc] + tl.minimum(w_chan, clip) * vals,)
+                            - _tl_abs(distances - (tc - DET_CHANNEL_RADIUS)), 0.0)
+        new_sums = new_sums + (sums[tc]
+                               + tl.sum(tl.minimum(w_chan, clip)[:, None] * vals, axis=0),)
     return new_sums
 
 
@@ -380,13 +385,13 @@ def _parallel_forward_sorted_kernel(n_p_ptr, w_p_c_ptr, weight_scale_ptr, order_
                                     num_cols,
                                     DET_CHANNEL_RADIUS: tl.constexpr, VIEW_GROUP: tl.constexpr,
                                     BLOCK_C: tl.constexpr, BLOCK_R: tl.constexpr,
-                                    ADD: tl.constexpr):
+                                    BLOCK_P: tl.constexpr, ADD: tl.constexpr):
     """This function is the Triton forward projection kernel that sorts the pixels by channel.
 
     One program computes ``BLOCK_R`` rows of ``BLOCK_C`` neighboring channels in one view.  No
     other program writes these values, so the kernel needs no atomic additions.  The program goes
-    through the pixels in the order of the channel of their center.  It writes a channel after the
-    last pixel that projects to this channel.
+    through the pixels in the order of the channel of their center, and it reads ``BLOCK_P`` pixels
+    at once.  It writes a channel after the last pixel that projects to this channel.
 
     If ``ADD`` is True, the kernel adds the projection to the values in the output.  Otherwise, it
     replaces these values, so the output needs no zeros.
@@ -418,10 +423,13 @@ def _parallel_forward_sorted_kernel(n_p_ptr, w_p_c_ptr, weight_scale_ptr, order_
     zeros = tl.zeros((BLOCK_R,), dtype=tl.float32)
     sums = (zeros,) * (2 * DET_CHANNEL_RADIUS + 1)
     for center in range(first_center, end_center):
-        for position in range(tl.load(first_view_ptr + center),
-                              tl.load(first_view_ptr + center + 1)):
-            p = tl.load(order_view_ptr + position)
-            vals = tl.load(values_ptr + p.to(tl.int64) * num_cols + r_offs, mask=r_mask, other=0.0)
+        end = tl.load(first_view_ptr + center + 1)
+        for position in range(tl.load(first_view_ptr + center), end, BLOCK_P):
+            positions = position + tl.arange(0, BLOCK_P)
+            p_mask = positions < end
+            p = tl.load(order_view_ptr + positions, mask=p_mask, other=0)
+            vals = tl.load(values_ptr + p.to(tl.int64)[:, None] * num_cols + r_offs[None, :],
+                           mask=p_mask[:, None] & r_mask[None, :], other=0.0)
             sums = _add_to_channels(sums, vals, tl.load(n_p_view_ptr + p) - center, w_p_c,
                                     DET_CHANNEL_RADIUS)
         # The later pixels do not project to this channel, so its sum is complete.
@@ -525,6 +533,7 @@ def _parallel_forward_view_batch_triton(values, pixel_indices,
             out = torch.empty((num_views, num_channels, launch_cols), dtype=_F32,
                               device=values.device)
         block_r = _tile_size(PARALLEL_SORTED_BLOCK_R, launch_cols, PARALLEL_SORTED_MIN_R)
+        block_p = PARALLEL_SORTED_FEW_ROWS_BLOCK_P if block_r <= PARALLEL_SORTED_FEW_ROWS else 1
         grid = (PARALLEL_SORTED_VIEW_GROUP * -(-int(num_channels) // PARALLEL_SORTED_BLOCK_C),
                 -(-num_views // PARALLEL_SORTED_VIEW_GROUP), -(-launch_cols // block_r))
         launch_key = ('pfwd_sorted', values.device.index, radius, add, block_r, int(num_views),
@@ -538,7 +547,7 @@ def _parallel_forward_view_batch_triton(values, pixel_indices,
                 weight_scale.reshape(num_views).contiguous(), order, first, values, out,
                 int(num_views), int(num_pixels), int(num_channels), launch_cols,
                 DET_CHANNEL_RADIUS=radius, VIEW_GROUP=PARALLEL_SORTED_VIEW_GROUP,
-                BLOCK_C=PARALLEL_SORTED_BLOCK_C, BLOCK_R=block_r, ADD=add,
+                BLOCK_C=PARALLEL_SORTED_BLOCK_C, BLOCK_R=block_r, BLOCK_P=block_p, ADD=add,
                 num_warps=PARALLEL_SORTED_NUM_WARPS,
                 num_stages=PARALLEL_SORTED_NUM_STAGES)
         _COMPILED_LAUNCH_KEYS.add(launch_key)

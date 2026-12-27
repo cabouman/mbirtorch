@@ -46,6 +46,7 @@ from mbirtorch.triton_parallel import (PARALLEL_BACK_BLOCK_P,
                                        PARALLEL_FWD_BLOCK_P,
                                        PARALLEL_FWD_BLOCK_R,
                                        PARALLEL_SORTED_BLOCK_C,
+                                       PARALLEL_SORTED_FEW_ROWS,
                                        PARALLEL_SORTED_VIEW_GROUP,
                                        _parallel_back_view_batch_triton,
                                        _parallel_forward_view_batch_triton,
@@ -406,13 +407,15 @@ def test_parallel_back_kernel_with_more_than_2_31_values_in_a_batch():
 
 
 @requires_cuda
+@pytest.mark.parametrize("num_rows", [41, PARALLEL_SORTED_FEW_ROWS + 1])
 @pytest.mark.parametrize("sorted_forward", ["0", "1"])
-def test_parallel_forward_kernels_add_into_a_stored_sinogram(sorted_forward, monkeypatch):
+def test_parallel_forward_kernels_add_into_a_stored_sinogram(sorted_forward, num_rows, monkeypatch):
+    # The sorted kernel reads several pixels at once for the smaller number of rows.
     monkeypatch.setenv("MBIRTORCH_SORTED_FORWARD", sorted_forward)
-    model = _parallel_model(shape=(3, 41, 7))
+    model = _parallel_model(shape=(3, num_rows, 7))
     _, pixel_indices, view_params, args = _body_inputs(model)
     values = _voxel_values(model, pixel_indices)
-    kernel_order = _parallel_kernel_order(41, 7, det_row_radius=0)
+    kernel_order = _parallel_kernel_order(num_rows, 7, det_row_radius=0)
     expected = _parallel_forward_view_batch_triton(values, pixel_indices, view_params, **args)
     stored = kernel_order.zeros(3, values.device)
     for _ in range(2):
@@ -448,11 +451,13 @@ def test_sorted_and_tap_forward_kernels_agree(monkeypatch):
 
 
 @requires_cuda
+@pytest.mark.parametrize("num_rows", [12, PARALLEL_SORTED_FEW_ROWS + 1])
 @pytest.mark.parametrize("case", ["empty_channels", "wide_voxels", "pixels_outside_detector",
                                   "last_group_of_views"])
-def test_sorted_forward_kernel_with_several_blocks_of_channels(case):
+def test_sorted_forward_kernel_with_several_blocks_of_channels(case, num_rows):
     """In every case, the detector has more channels than one program computes, and the last program
-    has fewer channels than the others.
+    has fewer channels than the others.  The kernel reads several pixels at once for the smaller
+    number of rows, and one pixel at a time for the larger one.
 
     empty_channels: The projection has so few pixels that no pixel projects to most of the channels.
     wide_voxels: Each voxel can project to five channels, so the programs share more pixels.
@@ -463,7 +468,7 @@ def test_sorted_forward_kernel_with_several_blocks_of_channels(case):
     channels, views = 3 * PARALLEL_SORTED_BLOCK_C + 5, 6
     if case == "last_group_of_views":
         views = PARALLEL_SORTED_VIEW_GROUP + 3
-    model = _parallel_model(shape=(views, 12, channels),
+    model = _parallel_model(shape=(views, num_rows, channels),
                             row_aspect=3.0 if case == "wide_voxels" else 1.0)
     if case == "pixels_outside_detector":
         model.set_params(no_warning=True, det_channel_offset=0.4 * channels)
