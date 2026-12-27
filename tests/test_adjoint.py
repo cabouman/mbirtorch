@@ -5,6 +5,7 @@ import pytest
 import torch
 
 import mbirtorch
+from mbirtorch.parallel_beam import _parallel_back_view_batch, _parallel_back_view_batch_cpu
 
 GEOMETRIES = ['parallel', 'cone', 'multiaxis', 'translation']
 
@@ -70,3 +71,36 @@ def test_cone_adjointness_with_unequal_detector_pitches(pitch_ratio, any_device)
     lhs = float(torch.sum(m.sparse_forward_project(x, idx) * y))
     rhs = float(torch.sum(x * m.sparse_back_project(y, idx)))
     assert abs(lhs - rhs) / max(abs(lhs), abs(rhs), 1e-30) < 1e-4, (lhs, rhs)
+
+
+# The two functions add the same terms in another order, so they differ only by rounding.
+ROUNDING_TOLERANCE = 1e-5
+
+
+@pytest.mark.parametrize('coeff_power', [1, 2])
+def test_parallel_back_projection_of_the_cpu_matches_the_other_devices(coeff_power):
+    """The parallel beam model uses its own back projection function on the CPU.  This function
+    gives the same result as the function for the other devices."""
+    torch.manual_seed(0)
+    model = small_model('parallel', 'cpu')
+    # With this offset, some pixels project outside the detector.
+    model.set_params(det_channel_offset=5.3, delta_det_channel=0.8, no_warning=True)
+    assert model._view_batch_bodies()[1] is _parallel_back_view_batch_cpu
+    pixels = torch.as_tensor(mbirtorch.gen_full_indices(
+        model.get_params('recon_shape'), use_ror_mask=False), dtype=torch.int64)
+    angles = torch.as_tensor(model.get_params('angles'), dtype=torch.float32)
+    sinogram = torch.rand(tuple(model.get_params('sinogram_shape')))
+    result, expected = [
+        function(sinogram, pixels, angles, coeff_power=coeff_power, **model._view_batch_args())
+        for function in (_parallel_back_view_batch_cpu, _parallel_back_view_batch)]
+    assert result.shape == expected.shape
+    assert (result - expected).abs().max() < ROUNDING_TOLERANCE * expected.abs().max()
+
+
+def test_parallel_back_projection_accepts_no_pixels(device):
+    """A back projection of no pixels returns an array with no rows."""
+    model = small_model('parallel', device)
+    sinogram_shape = tuple(model.get_params('sinogram_shape'))
+    result = model.sparse_back_project(torch.rand(sinogram_shape),
+                                       torch.zeros(0, dtype=torch.int64))
+    assert tuple(result.shape) == (0, sinogram_shape[1])

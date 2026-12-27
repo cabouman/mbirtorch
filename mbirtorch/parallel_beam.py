@@ -9,7 +9,7 @@ import numpy as np
 import torch
 
 from .geometry_rules import channel_index, pixel_xy, rotate_about_z
-from .horizontal_fan import fan_back_batch, fan_forward_batch
+from .horizontal_fan import fan_back_batch, fan_back_sum, fan_forward_batch
 from .tomography_model import TomographyModel
 
 _F32 = torch.float32
@@ -78,6 +78,30 @@ def _parallel_back_view_batch(sino_batch, pixel_indices, view_params_batch,
     sino_T = sino_batch.permute(0, 2, 1).contiguous()
     return fan_back_batch(sino_T, hfan_data, num_channels, det_channel_radius,
                           coeff_power=coeff_power, reduce_views=True)
+
+
+def _parallel_back_view_batch_cpu(sino_batch, pixel_indices, view_params_batch,
+                                  num_rows, num_cols, num_channels,
+                                  delta_det_channel, det_channel_offset,
+                                  delta_voxel, delta_voxel_row, det_channel_radius,
+                                  det_row_radius, vox_slice_radius,
+                                  coeff_power=1, slice_start=0, band_slices=None,
+                                  plan=None):
+    """This function computes the same result as :func:`_parallel_back_view_batch`.
+
+    mbirtorch uses this function on a CPU, because it is several times faster there.
+    """
+    assert slice_start == 0 and band_slices is None
+    hfan_data = _parallel_hfan_math(
+        pixel_indices, view_params_batch, num_rows, num_cols, num_channels,
+        delta_det_channel, det_channel_offset, delta_voxel, delta_voxel_row)
+    sino_T = sino_batch.permute(0, 2, 1).contiguous()
+    return fan_back_sum(sino_T, hfan_data, num_channels, det_channel_radius,
+                        coeff_power=coeff_power)
+
+
+# The function calls one torch operation for most of its work, so compiling it does not help.
+_parallel_back_view_batch_cpu._mbirtorch_no_compile = True
 
 
 class ParallelBeamModel(TomographyModel):
@@ -206,6 +230,8 @@ class ParallelBeamModel(TomographyModel):
         if parallel_back_kernel_usable(self)[0]:
             from .triton_parallel import _parallel_back_view_batch_triton
             back_body = _parallel_back_view_batch_triton
+        elif self.torch_device.type == 'cpu':
+            back_body = _parallel_back_view_batch_cpu
         else:
             back_body = _parallel_back_view_batch
         if parallel_forward_kernel_usable(self)[0]:
