@@ -74,6 +74,9 @@ BACK_EMPTY_FRACTION = 0.25
 CONE_BACK_MAX_GROUPS = 16
 CONE_BACK_NUM_WARPS = 4
 CONE_BACK_NUM_STAGES = 1
+# On the MI200 series, at most this many warps run on one SIMD unit at the same time.  Each warp can
+# then use more registers, so the kernel starts more loads before it waits for their values.
+CONE_BACK_MI200_WAVES_PER_EU = 3
 # The number of views in a batch when the model's view_batch_size is None.  The calling
 # code may use a smaller batch to fit in memory.
 CONE_BACK_VIEW_CHUNK = 128
@@ -102,7 +105,8 @@ def _cone_back_kernel(n_p_ptr, centers_ptr, w_p_c_ptr, weight_scale_ptr,
                       DET_CHANNEL_RADIUS: tl.constexpr, DET_ROW_RADIUS: tl.constexpr,
                       FIRST_ROW: tl.constexpr,
                       COEFF_POWER: tl.constexpr, ACCUMULATE: tl.constexpr,
-                      BLOCK_P: tl.constexpr, GROUPS: tl.constexpr, GROUP_SLICES: tl.constexpr):
+                      BLOCK_P: tl.constexpr, GROUPS: tl.constexpr, GROUP_SLICES: tl.constexpr,
+                      REUSE_CENTER: tl.constexpr):
     """This function is the Triton back projection kernel.  Each Triton program computes
     ``BLOCK_P`` pixels and ``GROUPS`` groups of ``GROUP_SLICES`` adjacent slices of the output.
 
@@ -125,6 +129,10 @@ def _cone_back_kernel(n_p_ptr, centers_ptr, w_p_c_ptr, weight_scale_ptr,
     Each thread computes one pixel and one slice of every group.  Threads that run together
     compute adjacent slices, so each of their load instructions reads adjacent detector rows.
     These rows are in fewer cache lines than the rows of slices that are far apart.
+
+    If ``REUSE_CENTER`` is True, a tap with weight zero reads the center channel again.  The values
+    of this channel are usually in the cache.  This is faster on the MI200 series, but not on an
+    H100.
     """
     # The tiles have the shape (GROUPS, BLOCK_P, GROUP_SLICES).
     p_offs = tl.program_id(0) * BLOCK_P + tl.arange(0, BLOCK_P)     # (BLOCK_P,)
@@ -168,6 +176,7 @@ def _cone_back_kernel(n_p_ptr, centers_ptr, w_p_c_ptr, weight_scale_ptr,
         inv_cos_phi = _tl_sqrt(1.0 + (v_det * inv_sdd) * (v_det * inv_sdd))
         l_max_r = tl.minimum(w_p_r, 1.0)[None, :, None]
         sino_view_ptr = sino_ptr + v * sino_view_stride
+        center_chan = tl.minimum(tl.maximum(centers, 0), num_channels - 1)
 
         for tr in _tap_range(-DET_ROW_RADIUS, DET_ROW_RADIUS + 1):
             w_row = tl.maximum((w_p_r[None, :, None] + 1.0) / 2.0 - _tl_abs(m_dist - tr), 0.0)
@@ -188,7 +197,10 @@ def _cone_back_kernel(n_p_ptr, centers_ptr, w_p_c_ptr, weight_scale_ptr,
                                   w_chan, 0.0)
                 if COEFF_POWER == 2:
                     w_chan = w_chan * w_chan
-                n_chan = tl.minimum(tl.maximum(n_tap, 0), num_channels - 1)
+                if REUSE_CENTER:
+                    n_chan = tl.where(w_chan > 0.0, n_tap, center_chan)
+                else:
+                    n_chan = tl.minimum(tl.maximum(n_tap, 0), num_channels - 1)
                 # The views have the channel axis before the row axis.  The row axis is
                 # contiguous, so each tile reads nearly consecutive addresses.
                 chan_ptr = sino_view_ptr + n_chan * row_stride
@@ -367,6 +379,9 @@ def _cone_back_view_batch_triton(sino_batch, pixel_indices, view_params_batch,
     # A Triton launch runs on the current CUDA device of the thread, which is device 0 in a
     # worker thread.  The device context makes the launch run on the device of the tensors.
     with torch.cuda.device(sino_batch.device), compile_lock:
+        on_mi200 = _is_mi200()
+        # Triton accepts this option only for AMD GPUs.
+        options = {'waves_per_eu': CONE_BACK_MI200_WAVES_PER_EU} if on_mi200 else {}
         for first_slice, num_programs, sizes in _back_slice_ranges(
                 launch_band, CONE_BACK_NUM_WARPS, CONE_BACK_MAX_GROUPS):
             _cone_back_kernel[-(-num_pixels // sizes['BLOCK_P']), num_programs](
@@ -379,8 +394,8 @@ def _cone_back_view_batch_triton(sino_batch, pixel_indices, view_params_batch,
                 DET_CHANNEL_RADIUS=int(det_channel_radius),
                 DET_ROW_RADIUS=int(det_row_radius), FIRST_ROW=kernel_order.first_row,
                 COEFF_POWER=int(coeff_power),
-                ACCUMULATE=target is not None, **sizes,
-                num_warps=CONE_BACK_NUM_WARPS, num_stages=CONE_BACK_NUM_STAGES)
+                ACCUMULATE=target is not None, **sizes, REUSE_CENTER=on_mi200,
+                num_warps=CONE_BACK_NUM_WARPS, num_stages=CONE_BACK_NUM_STAGES, **options)
     _COMPILED_LAUNCH_KEYS.add(launch_key)
     if target is not None:
         return accumulate_into
@@ -432,6 +447,11 @@ def _cone_back_view_peak_bytes(num_pixels, num_band_rows, args):
 _cone_back_view_batch_triton._view_peak_bytes = _cone_back_view_peak_bytes
 
 
+def _is_mi200():
+    """This function returns True if the current GPU is an AMD GPU of the MI200 series."""
+    return triton.runtime.driver.active.get_current_target().arch == MI200_ARCHITECTURE
+
+
 def _use_add_assembly():
     """This function returns True on AMD GPUs of the MI200 series.  Triton 3.8 and 3.9 compile an
     atomic addition to a loop for these GPUs.  The forward kernels for cone beam and multi-axis
@@ -440,7 +460,7 @@ def _use_add_assembly():
     The forward kernel for ordinary parallel beam has few atomic additions.  With the assembly
     instruction, it took up to 6% longer on an MI210 (2026-12-26).
     """
-    return triton.runtime.driver.active.get_current_target().arch == MI200_ARCHITECTURE
+    return _is_mi200()
 
 
 def _forward_tile_size(cap, extent, min_tile):
