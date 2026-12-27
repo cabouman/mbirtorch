@@ -119,3 +119,41 @@ def fan_back_batch(sino_batch_T, hfan_data, num_channels, det_channel_radius,
         else:
             out = out + A.unsqueeze(-1) * gathered
     return out
+
+
+def fan_back_sum(sino_batch_T, hfan_data, num_channels, det_channel_radius, coeff_power=1):
+    """This function computes the same sum as :func:`fan_back_batch` with ``reduce_views=True``.
+
+    Each output row is a weighted sum of detector channels.  The function computes these sums
+    with ``embedding_bag`` of torch.  On a CPU this is several times faster than the compiled
+    code of :func:`fan_back_batch`.
+
+    Args:
+        sino_batch_T: The same tensor as in :func:`fan_back_batch`.
+        hfan_data: The same tuple as in :func:`fan_forward_batch`.
+        num_channels (int): The number of detector channels.
+        det_channel_radius (int): The number of channel taps on each side of the center.
+        coeff_power (int): The power applied to each weight.
+
+    Returns:
+        (P, num_rows) tensor.
+    """
+    n_p, centers, W_p_c, weight_scale = hfan_data
+    vb, num_pixels = n_p.shape
+    num_rows = sino_batch_T.shape[2]
+    if 0 in (vb, num_pixels, num_rows):
+        # embedding_bag raises an error for an empty array.
+        return torch.zeros((num_pixels, num_rows), dtype=_F32, device=n_p.device)
+    num_taps = 2 * det_channel_radius + 1
+    weights = torch.empty((num_pixels, vb, num_taps), dtype=_F32, device=n_p.device)
+    channels = torch.empty((num_pixels, vb, num_taps), dtype=torch.int64, device=n_p.device)
+    # Row v*num_channels + n of the flat sinogram holds view v, channel n.
+    row_base = torch.arange(vb, device=n_p.device)[:, None] * num_channels
+    for tap in range(num_taps):
+        A, n = tap_weights(n_p, centers.to(torch.int64) + tap - det_channel_radius, W_p_c,
+                           weight_scale, num_channels)
+        weights[:, :, tap] = (A ** coeff_power).T
+        channels[:, :, tap] = (row_base + n).T
+    return torch.nn.functional.embedding_bag(
+        channels.view(num_pixels, -1), sino_batch_T.reshape(-1, num_rows),
+        per_sample_weights=weights.view(num_pixels, -1), mode='sum')
