@@ -167,6 +167,7 @@ def _multiaxis_back_kernel(n_p_ptr, centers_ptr, m0_ptr,
         m_dist = m - m_center
         center_row = m_center.to(tl.int32)
         sino_view_ptr = sino_ptr + v * sino_view_stride
+        center_chan = tl.minimum(tl.maximum(centers, 0), num_channels - 1)
 
         for tr in _tap_range(-DET_ROW_RADIUS, DET_ROW_RADIUS + 1):
             # In the vertical trapezoid rule, the footprint sets the width, and l_max_r caps it.
@@ -180,7 +181,7 @@ def _multiaxis_back_kernel(n_p_ptr, centers_ptr, m0_ptr,
 
             row_vals = tl.zeros((GROUPS, BLOCK_P, GROUP_SLICES), dtype=tl.float32)
             for tc in _tap_range(0, 2 * DET_CHANNEL_RADIUS + 1):
-                # A tap outside the detector gets weight zero, and its index is then clamped.
+                # A tap outside the detector gets weight zero.
                 n_tap = centers + (tc - DET_CHANNEL_RADIUS)
                 w_chan = tl.maximum((w_p_c + 1.0) / 2.0
                                     - _tl_abs(n_p - n_tap.to(tl.float32)), 0.0)
@@ -189,10 +190,12 @@ def _multiaxis_back_kernel(n_p_ptr, centers_ptr, m0_ptr,
                                   w_chan, 0.0)
                 if COEFF_POWER == 2:
                     w_chan = w_chan * w_chan
-                n_chan = tl.minimum(tl.maximum(n_tap, 0), num_channels - 1)
+                # A tap with weight zero reads the center channel again.  Its values are usually
+                # in the cache, so this load is faster than a load of another channel.
+                n_chan = tl.where(w_chan > 0.0, n_tap, center_chan)
                 # The sinogram views are in channel-major order, so the row axis is contiguous.
                 chan_ptr = sino_view_ptr + n_chan * row_stride
-                # The clamps keep every address inside the sinogram, so this load needs no mask.
+                # Every address is inside the sinogram, so this load needs no mask.
                 vals = tl.load((chan_ptr[None, :, None] + center_row) + (FIRST_ROW + tr))
                 row_vals = row_vals + w_chan[None, :, None] * vals
             acc = acc + w_row * row_vals
