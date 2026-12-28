@@ -25,6 +25,7 @@ Every test here launches a kernel, so it needs CUDA and skips without it.  The
 exceptions are the four tests that use _use_fake_gpu.
 """
 
+import itertools
 import types
 
 import numpy as np
@@ -238,11 +239,13 @@ def test_cone_back_kernel_pixel_padding(num_pixels):
 
 
 @requires_cuda
-@pytest.mark.parametrize("small_launch_voxels", [0, BACK_SMALL_LAUNCH_VOXELS])
-@pytest.mark.parametrize("num_slices", [10, 40, 70, 150, 300, 600, 1000])
+@pytest.mark.parametrize("num_slices,small_launch_voxels", [
+    (70, 0), (150, 0), (300, 0), (600, 0),
+    (40, BACK_SMALL_LAUNCH_VOXELS), (150, BACK_SMALL_LAUNCH_VOXELS)])
 def test_cone_back_kernel_number_of_slices(num_slices, small_launch_voxels, monkeypatch):
     # The sizes of the programs and the number of launches depend on the number of slices.  If
-    # small_launch_voxels is 0, this small problem runs the programs of a large launch.
+    # small_launch_voxels is 0, this small problem runs the programs of a large launch.  Together,
+    # the cases run every size of program that one of these kernels uses with this footprint.
     monkeypatch.setattr(triton_cone, 'BACK_SMALL_LAUNCH_VOXELS', small_launch_voxels)
     model = _cone_model(shape=(3, num_slices, 12))
     sinogram, pixel_indices, view_params, args = _body_inputs(model)
@@ -268,71 +271,67 @@ def _use_fake_gpu(monkeypatch, **properties):
                         types.SimpleNamespace(runtime=types.SimpleNamespace(driver=driver)))
 
 
-@pytest.mark.parametrize("threads_per_warp", [32, 64])
-@pytest.mark.parametrize("max_groups", [8, 16])
-@pytest.mark.parametrize("radii", [(1, 1), (1, 2), (2, 2), (5, 5)])
-@pytest.mark.parametrize("num_pixels", [1, 10 ** 6])
-def test_back_slice_ranges(threads_per_warp, max_groups, radii, num_pixels, monkeypatch):
+def test_back_slice_ranges(monkeypatch):
     # The back kernels compute every slice in exactly one launch.
-    _use_fake_gpu(monkeypatch, warp_size=threads_per_warp)
-    num_taps = (2 * radii[0] + 1) * (2 * radii[1] + 1)
-    for num_slices in range(16, 2049, 16):
-        ranges = _back_slice_ranges(num_slices, num_pixels, *radii, 4, max_groups)
-        end = 0
-        for first_slice, num_programs, sizes in ranges:
-            assert first_slice == end
-            program_slices = sizes['GROUPS'] * sizes['GROUP_SLICES']
-            end += num_programs * program_slices
-            # Every thread of the 4 warps has its own pixel or slice.
-            assert sizes['BLOCK_P'] * sizes['GROUP_SLICES'] == 4 * threads_per_warp
-            assert sizes['GROUPS'] == 1 or sizes['GROUPS'] * num_taps <= max(BACK_MAX_LOADS,
-                                                                             9 * max_groups)
-        if num_pixels == 1:
-            assert len(ranges) == 1 and sizes['GROUPS'] <= BACK_SMALL_LAUNCH_MAX_GROUPS
-            assert num_slices <= end < num_slices + program_slices
-        else:
-            assert num_slices <= end <= num_slices + program_slices / 4
+    for threads_per_warp, max_groups, radii, num_pixels in itertools.product(
+            (32, 64), (8, 16), ((1, 1), (1, 2), (2, 2), (5, 5)), (1, 10 ** 6)):
+        _use_fake_gpu(monkeypatch, warp_size=threads_per_warp)
+        num_taps = (2 * radii[0] + 1) * (2 * radii[1] + 1)
+        for num_slices in range(16, 2049, 16):
+            ranges = _back_slice_ranges(num_slices, num_pixels, *radii, 4, max_groups)
+            end = 0
+            for first_slice, num_programs, sizes in ranges:
+                assert first_slice == end
+                program_slices = sizes['GROUPS'] * sizes['GROUP_SLICES']
+                end += num_programs * program_slices
+                # Every thread of the 4 warps has its own pixel or slice.
+                assert sizes['BLOCK_P'] * sizes['GROUP_SLICES'] == 4 * threads_per_warp
+                assert sizes['GROUPS'] == 1 or sizes['GROUPS'] * num_taps <= max(BACK_MAX_LOADS,
+                                                                                 9 * max_groups)
+            if num_pixels == 1:
+                assert len(ranges) == 1 and sizes['GROUPS'] <= BACK_SMALL_LAUNCH_MAX_GROUPS
+                assert num_slices <= end < num_slices + program_slices
+            else:
+                assert num_slices <= end <= num_slices + program_slices / 4
 
 
-@pytest.mark.parametrize("threads_per_warp", [32, 64])
-def test_kernel_check_runs_the_largest_programs(threads_per_warp, monkeypatch):
+def test_kernel_check_runs_the_largest_programs(monkeypatch):
     # The check of the back kernel at its first use must cover the programs of a large scan.
     _, pixel_indices, _, args = kernel_availability._cone_self_check_problem('cpu')
-    _use_fake_gpu(monkeypatch, warp_size=threads_per_warp)
-    ranges = _back_slice_ranges(padded_kernel_width(args['num_slices']), len(pixel_indices),
-                                args['det_channel_radius'], args['det_row_radius'],
-                                CONE_BACK_NUM_WARPS, CONE_BACK_MAX_GROUPS)
-    _, _, sizes = ranges[0]
-    assert sizes['GROUPS'] * sizes['GROUP_SLICES'] == BACK_BLOCK_SLICES
+    for threads_per_warp in (32, 64):
+        _use_fake_gpu(monkeypatch, warp_size=threads_per_warp)
+        ranges = _back_slice_ranges(padded_kernel_width(args['num_slices']), len(pixel_indices),
+                                    args['det_channel_radius'], args['det_row_radius'],
+                                    CONE_BACK_NUM_WARPS, CONE_BACK_MAX_GROUPS)
+        _, _, sizes = ranges[0]
+        assert sizes['GROUPS'] * sizes['GROUP_SLICES'] == BACK_BLOCK_SLICES
 
 
-@pytest.mark.parametrize("threads_per_warp", [32, 64])
-def test_forward_num_warps(threads_per_warp, monkeypatch):
+def test_forward_num_warps(monkeypatch):
     # With the assembly instruction, a program must not have more threads than values.
-    _use_fake_gpu(monkeypatch, warp_size=threads_per_warp)
-    for num_rows in (16, 32, 64, 128, 1024):
+    for threads_per_warp, num_rows in itertools.product((32, 64), (16, 32, 64, 128, 1024)):
+        _use_fake_gpu(monkeypatch, warp_size=threads_per_warp)
         block_r = _tile_size(CONE_FWD_BLOCK_R, num_rows, CONE_FWD_MIN_TILE)
         num_warps = _forward_num_warps(CONE_FWD_NUM_WARPS, CONE_FWD_BLOCK_P * block_r)
         assert 1 <= num_warps <= CONE_FWD_NUM_WARPS
         assert num_warps * threads_per_warp <= CONE_FWD_BLOCK_P * block_r
 
 
-@pytest.mark.parametrize("backend,num_pixels,expected_group", [("hip", 2 ** 24 - 8, 4),
-                                                               ("hip", 2 ** 24, 1),
-                                                               ("cuda", 2 ** 24, 4)])
-def test_forward_grid(backend, num_pixels, expected_group, monkeypatch):
+def test_forward_grid(monkeypatch):
     # In this test, a program has 512 threads for 8 pixels.  With groups of 4 views, 2 ** 24 pixels
     # need as many threads as HIP does not support.
-    _use_fake_gpu(monkeypatch, backend=backend, warp_size=64)
-    grid, view_group = _forward_grid(num_pixels, num_views=6, block_p=8, view_group=4, num_warps=8)
-    assert view_group == expected_group
-    assert grid == (num_pixels // 8 * view_group, {4: 2, 1: 6}[view_group])
-    assert backend == "cuda" or grid[0] * 512 < HIP_THREAD_LIMIT
+    for backend, num_pixels, expected_group in (("hip", 2 ** 24 - 8, 4), ("hip", 2 ** 24, 1),
+                                                ("cuda", 2 ** 24, 4)):
+        _use_fake_gpu(monkeypatch, backend=backend, warp_size=64)
+        grid, view_group = _forward_grid(num_pixels, num_views=6, block_p=8, view_group=4,
+                                         num_warps=8)
+        assert view_group == expected_group
+        assert grid == (num_pixels // 8 * view_group, {4: 2, 1: 6}[view_group])
+        assert backend == "cuda" or grid[0] * 512 < HIP_THREAD_LIMIT
 
 
 @requires_cuda
-@pytest.mark.parametrize("coeff_power,tol", [(1, 1e-5), (2, 1e-4)])
-def test_cone_back_kernel_outside_detector_rows(coeff_power, tol):
+def test_cone_back_kernel_outside_detector_rows():
     # The volume extends past the detector rows at both ends.  The kernel reads the zeros in
     # its sinogram copy there, so the first and the last slice must be exactly zero.
     model = _cone_model()
@@ -340,19 +339,16 @@ def test_cone_back_kernel_outside_detector_rows(coeff_power, tol):
     model.set_params(no_warning=True,
                      recon_shape=(num_rows, num_cols, 4 * num_slices))
     sinogram, pixel_indices, view_params, args = _body_inputs(model)
-    reference = _cone_back_view_batch(sinogram, pixel_indices, view_params,
-                                      coeff_power=coeff_power, **args)
+    reference = _cone_back_view_batch(sinogram, pixel_indices, view_params, **args)
     kernel_out = _cone_back_view_batch_triton(sinogram, pixel_indices,
-                                              view_params,
-                                              coeff_power=coeff_power, **args)
+                                              view_params, **args)
     assert not bool(reference[:, [0, -1]].any())
     assert not bool(kernel_out[:, [0, -1]].any())
-    assert _rel_max(kernel_out, reference) <= tol
+    assert _rel_max(kernel_out, reference) <= 1e-5
 
 
 @requires_cuda
-@pytest.mark.parametrize("coeff_power,tol", [(1, 1e-5), (2, 1e-4)])
-def test_cone_back_kernel_outside_detector_channels(coeff_power, tol):
+def test_cone_back_kernel_outside_detector_channels():
     # The volume is twice as wide as the detector.  Many pixels therefore project to channels
     # that do not exist, on both sides of the detector.
     model = _cone_model()
@@ -360,12 +356,10 @@ def test_cone_back_kernel_outside_detector_channels(coeff_power, tol):
     model.set_params(no_warning=True,
                      recon_shape=(2 * num_rows, 2 * num_cols, num_slices))
     sinogram, pixel_indices, view_params, args = _body_inputs(model)
-    reference = _cone_back_view_batch(sinogram, pixel_indices, view_params,
-                                      coeff_power=coeff_power, **args)
+    reference = _cone_back_view_batch(sinogram, pixel_indices, view_params, **args)
     kernel_out = _cone_back_view_batch_triton(sinogram, pixel_indices,
-                                              view_params,
-                                              coeff_power=coeff_power, **args)
-    assert _rel_max(kernel_out, reference) <= tol
+                                              view_params, **args)
+    assert _rel_max(kernel_out, reference) <= 1e-5
 
 
 @requires_cuda

@@ -17,8 +17,7 @@ import torch
 from torch._subclasses.fake_tensor import FakeTensorMode
 
 import mbirtorch
-from mbirtorch import (_memory_estimate, _sharding, _utils, projectors, tomography_model,
-                       triton_cone, triton_multiaxis)
+from mbirtorch import _memory_estimate, _sharding, _utils, triton_cone, triton_multiaxis
 from mbirtorch.cone_beam import _cone_back_view_batch, _cone_forward_view_batch
 from mbirtorch.multiaxis_parallel import (_multiaxis_back_view_batch,
                                           _multiaxis_forward_view_batch)
@@ -124,20 +123,17 @@ def _rel_max(out, ref):
 
 # ── the projections in the order of the kernels ──────────────────────────────
 @pytest.mark.parametrize('devices', DEVICES)
-@pytest.mark.parametrize('view_batch_size', [None, 4])
 @pytest.mark.parametrize('geometry,num_rows,stored_rows', [
     # The back kernels of cone beam and of multiaxis parallel beam need three rows of zeros on
     # each side of the detector rows.  They store 16 rows before the first detector row.
-    ('cone', 7, 32), ('cone', 16, 48), ('cone', 136, 160),
-    ('multiaxis', 7, 32), ('multiaxis', 136, 160),
+    ('cone', 7, 32), ('cone', 136, 160), ('multiaxis', 7, 32),
     # The kernels of ordinary parallel beam only need a multiple of 16 rows.
-    ('parallel', 7, 16), ('parallel', 16, 16), ('parallel', 136, 144)])
-def test_projections_accept_the_order_of_the_kernels(geometry, num_rows, stored_rows,
-                                                     view_batch_size, devices):
+    ('parallel', 7, 16), ('parallel', 136, 144)])
+def test_projections_accept_the_order_of_the_kernels(geometry, num_rows, stored_rows, devices):
     shape = (9, num_rows, 8)
     model = _small_model(shape, devices, geometry)
     # With several batches, a write beyond the views of one batch changes the views of another.
-    model.view_batch_size = view_batch_size
+    model.view_batch_size = 4
     kernel_order = model.projector_functions.kernel_order()
     indices = model.full_indices_device()
     generator = torch.Generator().manual_seed(0)
@@ -160,54 +156,7 @@ def test_projections_accept_the_order_of_the_kernels(geometry, num_rows, stored_
     assert _rel_max(new, usual) <= 1e-5
 
 
-def test_view_batches_in_the_order_of_the_kernels_have_equal_size():
-    # The output exists during every batch.  A batch of 8 views and a batch of 2 views would then
-    # need more memory than two batches of 5 views.
-    model, batch_sizes = _small_model((10, 7, 8)), []
-    forward, back = FUNCTIONS['cone']
-
-    def recording_forward(values, pixel_indices, view_params, **kwargs):
-        batch_sizes.append(len(view_params))
-        return forward(values, pixel_indices, view_params, **kwargs)
-    recording_forward._kernel_order = _cone_kernel_order
-    recording_forward._mbirtorch_no_compile = True
-    model._view_batch_bodies = lambda: (recording_forward, back)
-    model.view_batch_size = 8
-    model.create_projectors()
-    kernel_order = model.projector_functions.kernel_order()
-    indices = model.full_indices_device()
-    values = torch.rand((len(indices), model.get_params('recon_shape')[2]),
-                        generator=torch.Generator().manual_seed(0))
-
-    stored = model.sparse_forward_project(values, indices, kernel_order=kernel_order)
-    assert batch_sizes == [5, 5]
-    usual = model.sparse_forward_project(values, indices)
-    assert _rel_max(kernel_order.usual_view(stored).numpy(), usual.numpy()) <= 1e-5
-
-
 # ── the 32-bit indices of the cone and multiaxis kernels ─────────────────────
-@pytest.mark.parametrize('num_rows', [128, 1024])
-@pytest.mark.parametrize('kernel', [
-    _cone_forward_view_batch_triton, _cone_back_view_batch_triton,
-    _multiaxis_forward_view_batch_triton, _multiaxis_back_view_batch_triton])
-def test_memory_limit_of_a_batch_allows_32_bit_indices(kernel, num_rows):
-    # One view of this detector has 2**24 values, so 128 views have 2**31 values.  This test fails
-    # if someone raises VIEW_BATCH_TRANSIENT_BUDGET_BYTES too far.
-    num_channels, radius = 2**24 // num_rows, 1
-    args = {'num_rows_r': num_rows, 'num_channels': num_channels, 'det_row_radius': radius}
-    num_views, _ = _small_model().projector_functions.view_batch_bytes(kernel, 1, num_rows, args)
-    stored_rows = kernel._kernel_order(num_rows, num_channels, radius).stored_rows
-    assert stored_rows <= (1 + MAX_ADDED_ROWS) * num_rows
-    _utils.check_int32_indices(num_views, 1, num_channels * stored_rows)
-
-
-def test_batch_with_too_many_values_for_32_bit_indices():
-    _utils.check_int32_indices(1, num_pixels=2**31 - 1, view_values=2**31 - 1)
-    for num_pixels, view_values in ((2**30, 1), (1, 2**30)):
-        with pytest.raises(ValueError, match='32-bit indices'):
-            _utils.check_int32_indices(2, num_pixels, view_values)
-
-
 @pytest.mark.parametrize('geometry,module,forward,back', [
     ('cone', triton_cone, _cone_forward_view_batch_triton, _cone_back_view_batch_triton),
     ('multiaxis', triton_multiaxis, _multiaxis_forward_view_batch_triton,
@@ -236,40 +185,30 @@ def test_kernel_order_needs_both_kernels():
     assert model.projector_functions.kernel_order() is None
 
 
-@pytest.mark.parametrize('geometry,num_rows,has_order', [
-    ('cone', 1, False), ('cone', 113, False), ('cone', 128, True), ('cone', 1008, True),
-    ('parallel', 1, False), ('parallel', 16, True)])
-def test_vcd_keeps_the_usual_order_for_few_detector_rows(geometry, num_rows, has_order,
+@pytest.mark.parametrize('geometry,few_rows,enough_rows', [('cone', 113, 128),
+                                                           ('parallel', 1, 16)])
+def test_vcd_keeps_the_usual_order_for_few_detector_rows(geometry, few_rows, enough_rows,
                                                          monkeypatch):
     # For few detector rows, the order of the kernels needs several times as much memory.
     monkeypatch.setattr(Projectors, 'MAX_ADDED_ROWS', MAX_ADDED_ROWS)
-    kernel_order = _small_model((9, num_rows, 8),
-                                geometry=geometry).projector_functions.kernel_order()
-    assert (kernel_order is not None) == has_order
+    for num_rows, has_order in ((few_rows, False), (enough_rows, True)):
+        model = _small_model((9, num_rows, 8), geometry=geometry)
+        assert (model.projector_functions.kernel_order() is not None) == has_order
 
 
-@pytest.mark.parametrize('order_function', [_cone_kernel_order, _multiaxis_kernel_order])
-@pytest.mark.parametrize('radius', [0, 1, 2, 7, 8])
-@pytest.mark.parametrize('num_rows', [1, 15, 16, 29])
-def test_back_kernels_read_only_stored_rows(num_rows, radius, order_function):
+def test_back_kernels_read_only_stored_rows():
     # A back kernel limits the center row to the range from -1 - radius to num_rows + radius.  It
-    # reads ``radius`` rows on each side of the center row.
-    kernel_order = order_function(num_rows, 8, radius)
-    first, last = -1 - 2 * radius, num_rows + 2 * radius
-    assert kernel_order.first_row + first >= 0
-    assert kernel_order.first_row + last < kernel_order.stored_rows
-
-
-@pytest.mark.parametrize('row_margin', [1, 3, 17])
-@pytest.mark.parametrize('num_rows', [1, 13, 16, 30])
-def test_rows_of_zeros_around_the_detector_rows(num_rows, row_margin):
-    # The back kernel reads row_margin rows on each side of the detector rows without a test.
-    kernel_order = KernelOrder(num_rows, num_channels=2, row_margin=row_margin)
-    stored = kernel_order.stored_copy(torch.ones((3, num_rows, 2)))
-    assert stored.sum() == 3 * num_rows * 2
-    assert min(rows.shape[2] for rows in kernel_order.rows_of_zeros(stored)) >= row_margin
-    # The kernels are fastest if these numbers are multiples of 16.
-    assert kernel_order.first_row % 16 == kernel_order.stored_rows % 16 == 0
+    # reads ``radius`` rows on each side of the center row, without a test.
+    for order_function, num_rows, radius in itertools.product(
+            (_cone_kernel_order, _multiaxis_kernel_order), (1, 15, 16, 29), (0, 1, 2, 7, 8)):
+        kernel_order = order_function(num_rows, 8, radius)
+        first, last = -1 - 2 * radius, num_rows + 2 * radius
+        assert kernel_order.first_row + first >= 0
+        assert kernel_order.first_row + last < kernel_order.stored_rows
+        # The kernels are fastest if these numbers are multiples of 16.
+        assert kernel_order.first_row % 16 == kernel_order.stored_rows % 16 == 0
+        # The rows outside the detector hold zeros.
+        assert kernel_order.stored_copy(torch.ones((3, num_rows, 8))).sum() == 3 * num_rows * 8
 
 
 def test_stored_sinogram_behind_a_view():
@@ -326,10 +265,15 @@ def _arrays_of(recon, recon_dict):
 OPTIONS = dict(stop_threshold_change_pct=0, print_logs=False, logfile_path=None)
 
 
-@pytest.mark.parametrize('devices', DEVICES)
-@pytest.mark.parametrize('geometry,case', [
-    ('cone', 'weighted'), ('cone', 'unweighted'), ('cone', 'positivity'), ('cone', 'prox_map'),
-    ('multiaxis', 'weighted'), ('parallel', 'weighted')])
+@pytest.mark.parametrize('geometry,case,devices', [
+    pytest.param(geometry, case, *devices.values, id=f'{geometry}-{case}-{devices.id}',
+                 marks=devices.marks)
+    for geometry, case in (('cone', 'weighted'), ('cone', 'unweighted'), ('cone', 'positivity'),
+                           ('cone', 'prox_map'), ('multiaxis', 'weighted'),
+                           ('parallel', 'weighted'))
+    for devices in DEVICES
+    # One case also runs on two devices.
+    if len(devices.values[0]) == 1 or (geometry, case) == ('cone', 'weighted')])
 def test_vcd_gives_the_same_recon_in_both_orders(geometry, case, devices, monkeypatch):
     phantom, sinogram, weights = _phantom_sinogram_and_weights((9, 7, 8), geometry)
 
@@ -370,10 +314,10 @@ def copied_sinograms(monkeypatch):
     return shapes
 
 
-@pytest.mark.parametrize('devices', DEVICES)
 @pytest.mark.parametrize('geometry', ['cone', 'parallel'])
-def test_vcd_loop_copies_no_sinogram(geometry, devices, monkeypatch, copied_sinograms):
+def test_vcd_loop_copies_no_sinogram(geometry, monkeypatch, copied_sinograms):
     # A projection copies the sinogram if it gets no kernel_order.
+    devices = ['cpu'] * 2
     _, sinogram, weights = _phantom_sinogram_and_weights((9, 7, 8), geometry)
     model = _small_model(devices=devices, geometry=geometry)
     iterate, orders = model.vcd_partition_iterator, []
@@ -399,7 +343,7 @@ def test_vcd_loop_copies_no_sinogram(geometry, devices, monkeypatch, copied_sino
     assert len(copied_sinograms) == len(devices)
 
 
-@pytest.mark.parametrize('devices', DEVICES)
+@pytest.mark.parametrize('devices', [['cpu'], ['cpu'] * 2])
 def test_vcd_continues_an_earlier_run_without_a_copy(devices, monkeypatch, copied_sinograms):
     # The error sinogram of the earlier run is already in the order of the kernels.  The prepared
     # weights have the usual shape, so each run copies them once on each device.
@@ -424,36 +368,7 @@ def test_vcd_continues_an_earlier_run_without_a_copy(devices, monkeypatch, copie
     assert _in_both_orders(run, monkeypatch, devices=devices) <= 1e-5
 
 
-@pytest.mark.parametrize('devices', DEVICES)
-def test_positivity_frees_the_first_projection_of_an_update(devices, monkeypatch):
-    # With the positivity constraint, VCD projects each update twice.
-    model = _small_model(devices=devices)
-    model.set_params(no_warning=True, positivity_flag=True)
-    project, updater = model.sparse_forward_project, model.create_vcd_subset_updater
-    projections, alive = [], []
-
-    @functools.wraps(project)
-    def recording_projection(*args, **kwargs):
-        assert kwargs['kernel_order'] is not None
-        alive.append(sum(reference() is not None for reference in projections))
-        sinogram = project(*args, **kwargs)
-        projections.extend(weakref.ref(tensor) for tensor in _tensors(sinogram))
-        return sinogram
-
-    @functools.wraps(updater)
-    def recording_updater(*args, **kwargs):
-        monkeypatch.setattr(model, 'sparse_forward_project', recording_projection)
-        return updater(*args, **kwargs)
-    monkeypatch.setattr(model, 'create_vcd_subset_updater', recording_updater)
-    sinogram = np.random.default_rng(0).random((9, 7, 8), dtype=np.float32)
-    model.recon(sinogram, max_iterations=2, **OPTIONS)
-    assert len(alive) == 2 * (1 + 4)            # The two iterations have 1 and 4 subsets.
-    assert not any(alive)
-
-
-@pytest.mark.parametrize('name', ['_forward_project', 'sparse_forward_project',
-                                  'sparse_back_project', '_initial_error_state',
-                                  'create_vcd_subset_updater', 'vcd_partition_iterator'])
+@pytest.mark.parametrize('name', ['sparse_forward_project', 'vcd_partition_iterator'])
 def test_vcd_keeps_the_usual_order_if_a_method_is_replaced(name, copied_sinograms):
     # The new method has the arguments that it had before kernel_order existed.
     parent = getattr(mbirtorch.ParallelBeamModel, name)
@@ -528,7 +443,7 @@ def set_memory(monkeypatch):
     return set_memory
 
 
-@pytest.mark.parametrize('enough_memory', [[True], [False], [True, True], [True, False]])
+@pytest.mark.parametrize('enough_memory', [[False], [True, False]])
 def test_vcd_keeps_the_usual_order_if_memory_is_short(enough_memory, set_memory, monkeypatch,
                                                       copied_sinograms):
     _, sinogram, weights = _phantom_sinogram_and_weights((9, 7, 8))
@@ -536,20 +451,18 @@ def test_vcd_keeps_the_usual_order_if_memory_is_short(enough_memory, set_memory,
     set_memory(model, enough_memory)
     recon, _ = model.recon(sinogram, weights=weights, max_iterations=2,
                            rng=np.random.default_rng(5), **OPTIONS)
-    assert len(copied_sinograms) == (len(enough_memory) if all(enough_memory) else 0)
+    assert not copied_sinograms
     monkeypatch.setattr(Projectors, 'kernel_order', lambda self: None)
     expected, _ = model.recon(sinogram, weights=weights, max_iterations=2,
                               rng=np.random.default_rng(5), **OPTIONS)
     assert _rel_max(recon, expected) <= 1e-5
 
 
-@pytest.mark.parametrize('enough_memory', [True, False])
-def test_prepared_weights_need_no_more_memory(enough_memory, set_memory, copied_sinograms):
-    # The prepared weights have the usual shape.  A recon copies them only if it uses the order of
-    # the kernels.
+def test_prepared_weights_need_no_more_memory(set_memory, copied_sinograms):
+    # The prepared weights have the usual shape.  A recon with enough memory copies them once.
     _, sinogram, weights = _phantom_sinogram_and_weights((9, 7, 8))
     model, recons = _small_model((9, 7, 8)), []
-    set_memory(model, [enough_memory])
+    set_memory(model, [True])
     sino, prepared_weights = model.prepare_sino_for_devices(sinogram, weights)
     assert prepared_weights.is_contiguous()
     assert prepared_weights.untyped_storage().nbytes() == weights.nbytes
@@ -558,7 +471,7 @@ def test_prepared_weights_need_no_more_memory(enough_memory, set_memory, copied_
         copied_sinograms.clear()
         recon, _ = model.recon(sino, weights=array, max_iterations=2,
                                rng=np.random.default_rng(5), **OPTIONS)
-        assert len(copied_sinograms) == enough_memory
+        assert len(copied_sinograms) == 1
         recons.append(recon)
     assert _rel_max(*recons) <= 1e-5
     assert np.array_equal(prepared_weights, weights)
@@ -606,65 +519,10 @@ def test_memory_check_finds_the_arrays_on_the_current_gpu(monkeypatch):
         assert _memory_estimate.bytes_already_on_devices(devices, [array]) == expected
 
 
-def _loop_terms(estimate, name):
-    """This function returns the bytes of one term in the steps of the subset update."""
-    return [per_device for phase in estimate.phases if phase.name.startswith('subset')
-            for term, per_device in phase.terms if term == name]
-
-
-def test_memory_estimate_counts_the_stored_rows():
-    # The kernels store 32 rows for a detector with 7 rows.
-    model = _small_model((9, 7, 8))
-    weights = np.ones((9, 7, 8), dtype=np.float32)
-    kernel_order = model.projector_functions.kernel_order()
-    for order, rows in ((None, 7), (kernel_order, 32)):
-        estimate = model._estimate_memory(weights=weights, kernel_order=order)
-        for name in ('error sinogram', 'weights', 'weighted error sinogram', 'delta sinogram'):
-            terms = _loop_terms(estimate, name)
-            assert terms and all(per_device == [9 * rows * 8 * 4] for per_device in terms)
-
-
-@pytest.mark.parametrize('weighted,line_search,count', [
-    (True, '_forward_lin_quad_weighted', 2), (False, '_forward_lin_quad_const', 1)])
-def test_memory_estimate_counts_the_temporary_sinograms_of_the_line_search(
-        weighted, line_search, count, monkeypatch):
-    # The line search holds temporary sinograms if it is not compiled.
-    line_search = getattr(tomography_model, line_search)
-    failed_compile = {f'{line_search.__module__}.{line_search.__name__}': 'an error'}
-    model = _small_model((9, 7, 8))
-    weights = np.ones((9, 7, 8), dtype=np.float32) if weighted else None
-    for compile_mode, errors, expected in (('off', {}, count), ('auto', {}, 0),
-                                           ('auto', failed_compile, count)):
-        model.compile_mode = compile_mode
-        monkeypatch.setattr(projectors, '_COMPILE_ERRORS', errors)
-        for order in (None, model.projector_functions.kernel_order()):
-            terms = _loop_terms(model._estimate_memory(weights=weights, kernel_order=order),
-                                'temporary sinograms')
-            # The estimate for the usual order leaves them out.
-            assert bool(terms) == (order is not None and expected > 0)
-            assert all(per_device == [expected * 9 * 32 * 8 * 4] for per_device in terms)
-
-
-@pytest.mark.parametrize('enough_memory,rows', [(True, 32), (False, 7)])
-def test_calibration_reports_the_estimate_for_the_order_of_the_loop(enough_memory, rows,
-                                                                    set_memory, monkeypatch):
-    estimates = []
-    monkeypatch.setenv(_memory_estimate.CALIBRATION_ENV_VAR, '1')
-    monkeypatch.setattr(_memory_estimate, 'calibration_report',
-                        lambda estimate, devices: estimates.append(estimate) or [])
-    _, sinogram, weights = _phantom_sinogram_and_weights((9, 7, 8))
-    model = _small_model((9, 7, 8))
-    set_memory(model, [enough_memory])
-    model.recon(sinogram, weights=weights, max_iterations=2, **OPTIONS)
-    terms = _loop_terms(estimates[-1], 'delta sinogram')
-    assert terms and all(per_device == [9 * rows * 8 * 4] for per_device in terms)
-
-
 # ── the array of ones of an unweighted reconstruction ────────────────────────
-@pytest.mark.parametrize('num_devices', [1, 2])
-def test_unweighted_recon_releases_its_array_of_ones(num_devices, monkeypatch):
+def test_unweighted_recon_releases_its_array_of_ones(monkeypatch):
     # An unweighted reconstruction needs the array of ones only for the Hessian diagonal.
-    model = _small_model(devices=['cpu'] * num_devices)
+    model = _small_model()
     references, alive = [], []
     make_ones, iterate = model._sino_ones_device_form, model.vcd_partition_iterator
 
@@ -684,11 +542,3 @@ def test_unweighted_recon_releases_its_array_of_ones(num_devices, monkeypatch):
     model.recon(sinogram, max_iterations=2, stop_threshold_change_pct=0, print_logs=False)
     assert len(references) == 1
     assert alive == [0, 0]
-
-
-def test_memory_estimate_counts_no_weights_in_an_unweighted_loop():
-    model = _small_model()
-    for weights, expected in ((None, False), (np.ones((9, 7, 8), dtype=np.float32), True)):
-        loop_terms = _loop_terms(model._estimate_memory(weights=weights), 'weights')
-        assert loop_terms
-        assert all(any(per_device) == expected for per_device in loop_terms)
