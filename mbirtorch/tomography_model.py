@@ -2307,18 +2307,21 @@ class TomographyModel(ParameterHandler):
             return direction, None
         return direction, _qggmrf.qggmrf_slice_pair_sum(slice_sums)
 
-    def _loss_constants(self, device):
-        """This method returns (fm_constant, qggmrf_params) for the compiled functions that run on
-        ``device``.  ``fm_constant`` is 1 / sigma_y^2, and ``qggmrf_params`` is
-        (b, sigma_x, p, q, T).
+    def _loss_constants(self, device=None):
+        """This method returns (fm_constant, qggmrf_params).  ``fm_constant`` is 1 / sigma_y^2, and
+        ``qggmrf_params`` is (b, sigma_x, p, q, T).
 
-        fm_constant and sigma_x are tensors, because their values change with the data.
-        torch.compile compiles a function again for a new Python float, but not for a new value
-        in a tensor."""
+        If ``device`` is given, fm_constant and sigma_x are tensors on this device.  A compiled
+        function should get these tensors, because torch.compile compiles a function again for a
+        new Python float, but not for a new value in a tensor.  If ``device`` is None, both are
+        floats.  A function that is not compiled runs faster with the floats, because every
+        operation on a tensor starts a kernel of its own on a GPU."""
         sigma_y, qggmrf_nbr_wts, sigma_x, p, q, T = self.get_params(
             ['sigma_y', 'qggmrf_nbr_wts', 'sigma_x', 'p', 'q', 'T'])
 
         def scalar(value):
+            if device is None:
+                return value
             return torch.tensor(value, dtype=torch.float32, device=device)
 
         return (scalar(1.0 / sigma_y ** 2.0),
