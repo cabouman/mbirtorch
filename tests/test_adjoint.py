@@ -89,7 +89,9 @@ def test_parallel_back_projection_of_the_cpu_matches_the_other_devices(coeff_pow
     pixels = torch.as_tensor(mbirtorch.gen_full_indices(
         model.get_params('recon_shape'), use_ror_mask=False), dtype=torch.int64)
     angles = torch.as_tensor(model.get_params('angles'), dtype=torch.float32)
-    sinogram = torch.rand(tuple(model.get_params('sinogram_shape')))
+    # Both functions ignore the channels after the last channel of the model.
+    num_views, num_rows, num_channels = model.get_params('sinogram_shape')
+    sinogram = torch.rand(num_views, num_rows, num_channels + 1)
     result, expected = [
         function(sinogram, pixels, angles, coeff_power=coeff_power, **model._view_batch_args())
         for function in (_parallel_back_view_batch_cpu, _parallel_back_view_batch)]

@@ -10,9 +10,18 @@ import torch
 
 from .geometry_rules import channel_index, pixel_xy, rotate_about_z
 from .horizontal_fan import fan_back_batch, fan_back_sum, fan_forward_batch
+from .projectors import Projectors
 from .tomography_model import TomographyModel
 
 _F32 = torch.float32
+
+# These values belong to the back projection on a CPU, _parallel_back_view_batch_cpu.
+# With fewer detector rows than this, _parallel_back_view_batch is as fast or faster.
+PARALLEL_BACK_CPU_MIN_ROWS = 16
+# The function uses about this many bytes for each pixel, view, and channel tap.
+PARALLEL_BACK_CPU_BYTES_PER_TAP = 24
+# A batch of views uses at most about this many bytes.
+PARALLEL_BACK_CPU_BATCH_BYTES = 256 * 2 ** 20
 
 
 def _parallel_hfan_math(pixel_indices, view_params_batch, num_rows, num_cols,
@@ -87,9 +96,8 @@ def _parallel_back_view_batch_cpu(sino_batch, pixel_indices, view_params_batch,
                                   det_row_radius, vox_slice_radius,
                                   coeff_power=1, slice_start=0, band_slices=None,
                                   plan=None):
-    """This function computes the same result as :func:`_parallel_back_view_batch`.
-
-    mbirtorch uses this function on a CPU, because it is several times faster there.
+    """This function computes the same result as :func:`_parallel_back_view_batch`.  mbirtorch
+    uses it on a CPU, because it is faster there unless the detector has few rows.
     """
     assert slice_start == 0 and band_slices is None
     hfan_data = _parallel_hfan_math(
@@ -100,7 +108,20 @@ def _parallel_back_view_batch_cpu(sino_batch, pixel_indices, view_params_batch,
                         coeff_power=coeff_power)
 
 
-# The function calls one torch operation for most of its work, so compiling it does not help.
+def _parallel_back_view_batch_cpu_cost(num_pixels, band_rows, args):
+    """This function returns the memory in bytes that one view of a batch uses in
+    :func:`_parallel_back_view_batch_cpu`, and the number of views in a batch.
+    """
+    num_taps = 2 * int(args['det_channel_radius']) + 1
+    plane_bytes = 4 * int(args['num_channels']) * int(band_rows)
+    bytes_per_view = (PARALLEL_BACK_CPU_BYTES_PER_TAP * num_taps * int(num_pixels)
+                      + plane_bytes)
+    views_that_fit = PARALLEL_BACK_CPU_BATCH_BYTES // max(1, bytes_per_view)
+    return bytes_per_view, max(1, min(Projectors.VIEW_BATCH_BODY_DEFAULT, views_that_fit))
+
+
+_parallel_back_view_batch_cpu._view_batch_cost = _parallel_back_view_batch_cpu_cost
+# The function is fast without torch.compile, which needs several seconds for each new shape.
 _parallel_back_view_batch_cpu._mbirtorch_no_compile = True
 
 
@@ -230,7 +251,10 @@ class ParallelBeamModel(TomographyModel):
         if parallel_back_kernel_usable(self)[0]:
             from .triton_parallel import _parallel_back_view_batch_triton
             back_body = _parallel_back_view_batch_triton
-        elif self.torch_device.type == 'cpu':
+        elif (self.torch_device.type == 'cpu' and self.compile_enabled
+                and self.get_params('sinogram_shape')[1] >= PARALLEL_BACK_CPU_MIN_ROWS):
+            # With compile_mode='off', the other function is used, because it also supports
+            # second derivatives.
             back_body = _parallel_back_view_batch_cpu
         else:
             back_body = _parallel_back_view_batch
