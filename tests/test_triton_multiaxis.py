@@ -302,12 +302,12 @@ def test_multiaxis_back_kernel_pixel_padding(num_pixels):
 
 @requires_cuda
 @pytest.mark.parametrize("num_rows,small_launch_voxels", [
-    (70, 0), (150, 0), (300, 0), (600, 0),
+    (70, 0), (130, 0), (300, 0), (600, 0),
     (40, triton_cone.BACK_SMALL_LAUNCH_VOXELS), (150, triton_cone.BACK_SMALL_LAUNCH_VOXELS)])
 def test_multiaxis_back_kernel_number_of_slices(num_rows, small_launch_voxels, monkeypatch):
     # The sizes of the programs and the number of launches depend on the number of slices.  If
     # small_launch_voxels is 0, this small problem runs the programs of a large launch.  Together,
-    # the cases run every size of program that one of these kernels uses with this footprint.
+    # the cases run every size of program that the multi-axis kernel uses with this footprint.
     monkeypatch.setattr(triton_cone, 'BACK_SMALL_LAUNCH_VOXELS', small_launch_voxels)
     model = _ma_model(shape=(3, num_rows, 12))
     sinogram, pixel_indices, view_params, args = _body_inputs(model)
@@ -620,12 +620,8 @@ def test_multiaxis_kernel_pair_adjointness():
 
 @requires_cuda
 def test_multiaxis_kernels_span_several_row_chunks():
-    # Every shape above is narrower than the forward kernel's row tile, so its
-    # row grid axis holds exactly one program and a bug in that offset would
-    # not show.  _tile_size caps the tile at next_pow2(extent), so forcing more
-    # chunks takes more rows than the pinned tile: this shape gives the forward
-    # kernel several detector row chunks and the back kernel several slice
-    # chunks.
+    # In this shape, each program of the forward kernel computes several blocks of detector
+    # rows, and the back kernel runs several programs along the slices.
     shape = (4, 4 * MULTIAXIS_FWD_BLOCK_R, 16)
     model = _ma_model(shape=shape)
     sinogram, pixel_indices, view_params, args = _body_inputs(model)

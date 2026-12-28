@@ -5,10 +5,9 @@ divides the reconstruction into steps, which it calls phases, and sums the bytes
 mbirtorch uses the estimate to choose how many GPUs to use.  If the reconstruction does not
 fit on the available GPUs, mbirtorch raises an error.  mbirtorch does not make this check when
 it uses one GPU, when the user sets the GPUs with ``configure_devices``, or when the devices are
-not CUDA devices.  The VCD loop also uses the estimate, on any number of CUDA devices.  It stores
-its sinograms in the order of the kernels only if the estimated memory fits on these devices.
-The class ``KernelOrder`` in ``projectors.py`` describes this order.  In this module, a cylinder
-array has shape (pixels, slices).
+not CUDA devices.  On any number of GPUs, the VCD loop stores its sinograms in the order of the
+kernels only if the estimated memory fits (see ``KernelOrder`` in ``projectors.py``).  In this
+module, a cylinder array has shape (pixels, slices).
 """
 
 import math

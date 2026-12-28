@@ -173,8 +173,7 @@ class TomographyModel(ParameterHandler):
         self._size_limit_fallback = None
         self._size_limit_held = None
         # The memory check runs when mbirtorch chooses the devices.  A later change to this value
-        # has no effect until the shapes change.  _vcd_kernel_order checks the memory in every
-        # case.
+        # has no effect until the shapes change.  _vcd_kernel_order ignores this value.
         self.skip_memory_check = False
         self.memory_check_margin = 0.15
         # Only the tests read these two values.
@@ -1380,13 +1379,12 @@ class TomographyModel(ParameterHandler):
 
     def _vcd_kernel_order(self, **call_arrays):
         """This method returns the :class:`mbirtorch.projectors.KernelOrder` in which the VCD
-        loop stores its sinograms, or None if the loop stores them with the shape (views, rows,
-        channels).
+        loop stores its sinograms, or None if the loop stores them in the usual order.
 
         In the order of the kernels, no projection copies a sinogram, but the rows of zeros need
-        memory.  The loop uses this order only if the estimated peak memory fits on the devices.
-        The choice of the devices does not depend on the order, so a reconstruction that fits in
-        memory only with the usual shape still runs.  ``call_arrays`` are the arguments of
+        memory during the whole loop.  In the usual order, each projection copies only one batch of
+        views at a time.  The loop therefore uses the order of the kernels only if the estimated
+        peak memory fits on the devices.  ``call_arrays`` are the arguments of
         :meth:`_estimate_memory` that describe the reconstruction."""
         # This check comes first.  projector_functions raises an error if a geometry replaces both
         # projection methods and does not define _view_batch_bodies.
@@ -1401,12 +1399,12 @@ class TomographyModel(ParameterHandler):
         return kernel_order if fits else None
 
     def _vcd_accepts_kernel_order(self):
-        """This method returns False if a subclass replaces a method that VCD calls by a method
-        that accepts only sinograms with the usual shape."""
+        """This method returns False if a subclass replaces a method that VCD calls, and the new
+        method accepts only sinograms in the usual order."""
         methods = (self._forward_project, self.sparse_forward_project, self.sparse_back_project,
                    self._initial_error_state, self.create_vcd_subset_updater)
-        # vcd_partition_iterator receives the error sinogram, but no argument tells it the order.
-        # For this reason, VCD uses the order only with the original method.
+        # vcd_partition_iterator has no argument for the order of the error sinogram.  A method that
+        # replaces it is therefore assumed to accept only the usual order.
         iterator = inspect.unwrap(self.vcd_partition_iterator)
         return (getattr(iterator, '__func__', iterator) is TomographyModel.vcd_partition_iterator
                 and all('kernel_order' in inspect.signature(method).parameters
@@ -1414,11 +1412,9 @@ class TomographyModel(ParameterHandler):
 
     @staticmethod
     def _sinogram_for_vcd(sinogram, kernel_order):
-        """This method prepares a sinogram on the devices for the VCD loop.
-
-        The method returns the pair (stored, view).  ``stored`` is the sinogram in the order
-        ``kernel_order``, and only the loop uses it.  ``view`` has the usual shape and shares the
-        memory of ``stored``.  If ``kernel_order`` is None, both are ``sinogram`` itself."""
+        """This method returns the pair (stored, view) for a sinogram on the devices.  ``stored``
+        is the sinogram in the order ``kernel_order``, for the VCD loop.  ``view`` is a view of
+        ``stored`` in the usual order.  If ``kernel_order`` is None, both are ``sinogram``."""
         if kernel_order is None:
             return sinogram, sinogram
         stored = _sharding.on_each_tensor(kernel_order.stored, sinogram)
@@ -1475,8 +1471,8 @@ class TomographyModel(ParameterHandler):
         sino = self._shard_sinogram(sinogram)
         if weights is None:
             return sino
-        # The weights keep the usual shape, which needs less memory than the order of the kernels.
-        # Each reconstruction that uses the order of the kernels copies them once.
+        # The weights stay in the usual order, which needs less memory.  A reconstruction that uses
+        # the order of the kernels copies them once.
         return sino, self._shard_sinogram(weights)
 
     def _shard_recon(self, recon):
@@ -1557,13 +1553,11 @@ class TomographyModel(ParameterHandler):
     def _initial_error_state(self, sinogram, init_recon, weights,
                              constant_weights, scale_recon_to_sinogram, kernel_order=None):
         """This method returns the initial pair (error_sinogram, init_recon).  Both are scaled
-        by the scale factor alpha that best fits the projection to the sinogram.  The method
-        stores the error sinogram in the order ``kernel_order`` and returns a view with the usual
-        shape."""
+        by the scale factor alpha that best fits the projection to the sinogram.  If
+        ``kernel_order`` is given, the method stores the error sinogram in this order and returns
+        a view in the usual order."""
         self.logger.info('Initializing error sinogram')
-        # The projection becomes the error sinogram, so it is computed in the order of the VCD
-        # loop.  A subclass may replace the projection by a method without the argument
-        # kernel_order.
+        # A subclass may replace the projection by a method without the argument kernel_order.
         order = {} if kernel_order is None else {'kernel_order': kernel_order}
         fwd = self._forward_project(init_recon, output_sharded=True, **order)
         if kernel_order is not None:
@@ -2710,7 +2704,7 @@ class TomographyModel(ParameterHandler):
         self._log_device_report()
 
         # The loop uses stored_weights and stored_error, which _sinogram_for_vcd returns.  All
-        # other steps use weights and error_sinogram, which are views with the usual shape.
+        # other steps use weights and error_sinogram, which are views in the usual order.
         constant_weights = weights is None
         if constant_weights:
             stored_weights = weights = 1
@@ -2829,7 +2823,7 @@ class TomographyModel(ParameterHandler):
                 if prox_input is None and partition_sequence[i] not in pair_lists:
                     pair_lists[partition_sequence[i]] = vcd_utils.gen_neighbor_pair_lists(
                         partition, recon_shape)
-                # This call updates stored_error in place, and error_sinogram shows the update.
+                # This call updates stored_error in place, so its view error_sinogram changes too.
                 (flat_recon, stored_error, l1_for_partition, alpha,
                  delta_sumsq_partition) = self.vcd_partition_iterator(
                     vcd_subset_updater, flat_recon, stored_error, partition,
