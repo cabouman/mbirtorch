@@ -733,7 +733,9 @@ class QGGMRFDenoiser(TomographyModel):
         idx_per_dev = [[torch.as_tensor(partition[k], dtype=torch.int64).to(d)
                         for d in devices] for k in range(partition.shape[0])]
         pairs_per_dev = [_subset_pair_lists(partition, image_shape, d) for d in devices]
-        constants_per_dev = [self._loss_constants(d) for d in devices]
+        # Only the function in grad_hess is compiled, so only this function gets the tensors.
+        params_per_dev = [self._loss_constants(d)[1] for d in devices]
+        fm_constant, qggmrf_params = self._loss_constants()
         halos = {'left': [None] * n, 'right': [None] * n}
 
         nmae_update = np.zeros(max_iters)
@@ -755,10 +757,9 @@ class QGGMRFDenoiser(TomographyModel):
                         idx = idx_per_dev[k]
 
                         def terms_worker(j, dev):
-                            fm_constant, qggmrf_params = constants_per_dev[j]
                             grad, hess, slice_b_tilde_2 = grad_hess[j](
                                 flat_image.tensors[j], image_shape, idx[j],
-                                qggmrf_params, left_halo=halos['left'][j],
+                                params_per_dev[j], left_halo=halos['left'][j],
                                 right_halo=halos['right'][j])
                             cur_error = flat_error.tensors[j][idx[j]]
                             forward_grad = -fm_constant * cur_error
@@ -789,7 +790,7 @@ class QGGMRFDenoiser(TomographyModel):
                         boundary_sums = [
                             _qggmrf.qggmrf_boundary_pair_sum(
                                 flat_image.tensors[j][idx[j], -1], halos['right'][j][idx[j]],
-                                deltas[j][:, -1], delta_right[j], constants_per_dev[j][1])
+                                deltas[j][:, -1], delta_right[j], qggmrf_params)
                             for j in range(n) if delta_right[j] is not None]
                         if boundary_sums:
                             prior_quadratic = prior_quadratic - combine_on_lead(boundary_sums)
