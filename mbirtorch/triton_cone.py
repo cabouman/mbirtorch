@@ -59,44 +59,36 @@ _tl_sqrt = _tl_builtin('sqrt')
 # plain range when the installed triton has no static_range.
 _tap_range = _tl_builtin('static_range') or range
 
-# This is the architecture of the AMD GPUs MI210, MI250, and MI250X.
+# This is the architecture of the AMD MI200 series, which are the GPUs MI210, MI250, and MI250X.
 MI200_ARCHITECTURE = 'gfx90a'
-# These six constants are for the back kernels of cone beam and multi-axis parallel beam.
-# The function _back_slice_ranges uses them.
+
+# The next six constants set the sizes of the programs of the back kernels for cone beam and
+# multi-axis parallel beam.  The function _back_slice_ranges uses them.
+#
 # One program computes at most this many slices of a pixel.  The number of GPU registers limits it.
-# This constant matters only for GPUs with 64 threads in a warp.
 BACK_BLOCK_SLICES = 512
-# The threads that run together compute at least this many adjacent slices.  With 8 adjacent slices,
-# the cone kernel took 33% longer for 32 slices on an H100, and 36% longer on an MI210 (2026-12-26).
+# The threads of a warp compute at least this many adjacent slices.  A smaller number is slower.
 BACK_MIN_GROUP_SLICES = 16
-# This fraction of the last program's slices can be beyond the last slice of the volume.  One such
-# program is about as fast as two smaller programs (estimated from times on both GPUs, 2026-12-26).
+# This fraction of the last program's slices can be beyond the last slice of the output.  If more of
+# them are beyond it, smaller programs compute the last slices.
 BACK_EMPTY_FRACTION = 0.25
 # If a footprint has more than 3 channels or more than 3 rows, one thread computes several slices
-# only if it loads at most this many values from each view.  With more values, most kernels took
-# longer on an H100 and on an MI210.  For voxels of twice the default size, 16 slices per thread
-# took 83% longer than 2 on an H100 (2026-12-27).
+# only if it loads at most this many values from each view.  A larger number is usually slower.
 BACK_MAX_LOADS = 72
-# If a launch computes fewer voxels than this number, the GPU runs most of the programs at the same
-# time.  Small programs are then faster than large ones, and one launch is faster than several.  Of
-# several numbers from 200,000 to 1,000,000, this one was the best on an H100 and on an MI210
-# (2026-12-27).
+# If a launch computes fewer voxels than this number, small programs are faster than large ones, and
+# one launch is faster than several.
 BACK_SMALL_LAUNCH_VOXELS = 700_000
 # In such a launch, one thread computes at most this many slices.
 BACK_SMALL_LAUNCH_MAX_GROUPS = 2
 
-# One thread of the cone back kernel computes at most this many slices.  With 8 slices, the kernel
-# took 29% longer for 1008 slices on an H100 (2026-12-26).
+# One thread of the cone back kernel computes at most this many slices.
 CONE_BACK_MAX_GROUPS = 16
 CONE_BACK_NUM_WARPS = 4
 CONE_BACK_NUM_STAGES = 1
-# On the MI200 series, the compiler plans for exactly this many warps on one SIMD unit.  Each warp
-# can then use up to 168 registers, so the kernel starts more loads before it waits for their
-# values.  This value was the fastest one from 1 to 4 on an MI210 (2026-12-27).
+# On the MI200 series, the compiler plans for this many warps on one SIMD unit.  With fewer warps,
+# each warp can use more registers.
 CONE_BACK_MI200_WAVES_PER_EU = 3
-# Programs with fewer groups of slices do not use this option.  With it, the back projection of 16
-# slices on an MI210 took 12% longer for one subset of the pixels, and 21% less time for all pixels
-# (2026-12-27).
+# Programs with fewer groups of slices do not use this option, because it can make them slower.
 CONE_BACK_MI200_MIN_GROUPS = 2
 # The number of views in a batch when the model's view_batch_size is None.  The calling
 # code may use a smaller batch to fit in memory.
@@ -151,13 +143,11 @@ def _cone_back_kernel(n_p_ptr, centers_ptr, w_p_c_ptr, weight_scale_ptr,
     detector row hold zeros.  A tap outside the detector rows reads one of these zeros, so the
     kernel does not test the row.
 
-    Each thread computes one pixel and one slice of every group.  Threads that run together
-    compute adjacent slices, so each of their load instructions reads adjacent detector rows.
-    These rows are in fewer cache lines than the rows of slices that are far apart.
+    Each thread computes one pixel and one slice of every group.  The threads of a warp compute
+    adjacent slices, so each load instruction reads adjacent detector rows from few cache lines.
 
-    If ``REUSE_CENTER`` is True, a tap with weight zero reads the center channel again.  The values
-    of this channel are usually in the cache.  This is faster on the MI200 series, but not on an
-    H100.
+    If ``REUSE_CENTER`` is True, a tap with weight zero reads the center channel again, because its
+    values are usually in the cache.  The wrapper uses this only on the MI200 series.
     """
     # The tiles have the shape (GROUPS, BLOCK_P, GROUP_SLICES).
     p_offs = tl.program_id(0) * BLOCK_P + tl.arange(0, BLOCK_P)     # (BLOCK_P,)
@@ -234,9 +224,8 @@ def _cone_back_kernel(n_p_ptr, centers_ptr, w_p_c_ptr, weight_scale_ptr,
                 row_vals = row_vals + w_chan[None, :, None] * vals
             acc = acc + w_row * row_vals
 
-    # If Triton knows that the slices are adjacent in the output, it gives 4 adjacent slices to
-    # each thread in the whole kernel.  The threads of a warp then read detector rows that are far
-    # apart, and the kernel is slower.  This step is always 1, but Triton does not know its value.
+    # This step is always 1, but Triton does not know its value.  If Triton knows that the slices
+    # are adjacent in the output, it gives 4 adjacent slices to each thread, which is slower.
     step = (row_stride > 0).to(tl.int32)
     out_ptrs = out_ptr + p_offs.to(tl.int64)[None, :, None] * band_len + l_offs * step
     if ACCUMULATE:
@@ -262,19 +251,15 @@ def _back_slice_ranges(num_slices, num_pixels, det_channel_radius, det_row_radiu
     """This function divides the slices of a back projection into ranges.  A wrapper launches the
     back kernel once for each range.
 
-    One program computes ``BLOCK_P`` pixels and ``GROUPS`` groups of ``GROUP_SLICES`` adjacent
-    slices.  Each of its threads computes one pixel and one slice of every group.  Large programs
-    are the fastest if a launch computes many voxels.  But the last program of a range can also
-    compute slices beyond the last slice, and this work is wasted.  The function therefore uses
-    smaller programs for the last slices.  If a launch computes few voxels, the function returns
-    only one range with small programs.
+    Large programs are the fastest if a launch computes many voxels, but the last program can also
+    compute slices beyond the last slice.  The function therefore uses smaller programs for the last
+    slices.  If a launch computes few voxels, the function returns one range with small programs.
 
-    ``num_slices`` is a multiple of 16.  The footprint of a voxel has ``2 * det_channel_radius + 1``
-    channels and ``2 * det_row_radius + 1`` rows.  ``num_warps`` is the number of warps of a program.
+    ``num_slices`` is a multiple of 16.  ``num_warps`` is the number of warps of a program.
     ``max_groups`` is the largest number of groups for a footprint of 3 channels and 3 rows.  A
-    larger footprint gets fewer groups.  The function returns a list with one entry for each range.
-    The entry has the first slice of the range, the number of programs along the slices, and a
-    dictionary with the three sizes.
+    larger footprint can get fewer groups.  The function returns a list with one entry for each
+    range.  The entry has the first slice of the range, the number of programs along the slices, and
+    a dictionary with the constants ``BLOCK_P``, ``GROUPS``, and ``GROUP_SLICES`` of the kernel.
     """
     threads_per_warp = triton.runtime.driver.active.get_current_target().warp_size
     max_groups = min(max_groups, BACK_BLOCK_SLICES // threads_per_warp)
@@ -498,10 +483,7 @@ def _is_mi200():
 
 def _use_add_assembly():
     """This function returns True on AMD GPUs of the MI200 series.  Triton 3.8 and 3.9 compile an
-    atomic addition to a loop for these GPUs.  The forward kernels for cone beam and multi-axis
-    parallel beam use an assembly instruction instead.
-
-    The default forward kernel for ordinary parallel beam needs no atomic additions.
+    atomic addition to a loop for these GPUs, so ``_atomic_add`` uses an assembly instruction.
     """
     return _is_mi200()
 
@@ -585,9 +567,8 @@ def _cone_forward_kernel(n_p_ptr, centers_ptr, w_p_c_ptr, weight_scale_ptr,
     padded by the wrapper.  The kernel masks pixel indices at or beyond ``num_pixels``, and the
     wrapper removes the padded rows.
 
-    ``VIEW_GROUP`` consecutive programs compute the same pixels in different views.  The GPU
-    runs them at about the same time.  They read nearly the same voxels, so the L2 cache can
-    serve many of the reads.
+    ``VIEW_GROUP`` consecutive programs compute the same pixels in different views, so the L2
+    cache can serve many of their reads.
     """
     v = tl.program_id(1) * VIEW_GROUP + tl.program_id(0) % VIEW_GROUP
     if v >= num_views:                     # The last group can have fewer views.
@@ -611,9 +592,8 @@ def _cone_forward_kernel(n_p_ptr, centers_ptr, w_p_c_ptr, weight_scale_ptr,
     # These values are the same for every detector row.
     slope = w_p_r[:, None]                                          # (BLOCK_P, 1)
     l_max_r = tl.minimum(w_p_r, 1.0)[:, None]
-    # The tangent of the elevation angle is elevation_mag * z / source_detector_dist, as in
-    # the back kernel.  It is a linear function of the slice index.  tan_center is its value
-    # at the center slice, and tan_step is the difference between two neighboring slices.
+    # The tangent of the elevation angle is a linear function of the slice index.  tan_slice_0 is
+    # its value at slice 0 of the full volume, and tan_step is the change from slice to slice.
     tan_step = (elevation_mag * inv_sdd * delta_voxel_slice)[:, None]
     tan_slice_0 = (elevation_mag * inv_sdd
                    * (z_offset - delta_voxel_slice * slice_center))[:, None]

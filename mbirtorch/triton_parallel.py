@@ -43,17 +43,15 @@ PARALLEL_FWD_MIN_TILE = 8
 PARALLEL_FWD_VIEW_CHUNK = 128
 
 # These constants are for the forward kernel that sorts the pixels by channel.  One program
-# computes BLOCK_C channels of one view.  The sizes were measured on an H100 and on an AMD MI210 on
-# 2026-12-27.
+# computes BLOCK_C channels of one view.
 PARALLEL_SORTED_BLOCK_C = 16
 PARALLEL_SORTED_NUM_WARPS = 1
 PARALLEL_SORTED_NUM_STAGES = 1
 # The keys of this dictionary are the numbers of rows that one program can compute.  Each value is
-# the number of pixels that the program then reads at once.  With few rows, one pixel at a time
-# would give the threads too little work.
+# the number of pixels that the program then reads at once, so that all threads have enough work.
 PARALLEL_SORTED_BLOCK_P = {16: 16, 32: 16, 64: 16, 128: 8, 256: 1}
-# Successive programs compute the same channels in this number of neighboring views.  They read many
-# of the same voxels at about the same time, so the L2 cache can serve them.
+# This many consecutive programs compute the same channels in different views, so the L2 cache can
+# serve many of their reads.
 PARALLEL_SORTED_VIEW_GROUP = 8
 
 
@@ -109,8 +107,7 @@ def _parallel_back_kernel(n_p_ptr, centers_ptr, w_p_c_ptr, weight_scale_ptr,
 
     acc = tl.zeros((BLOCK_P, BLOCK_R), dtype=tl.float32)
     for v in range(num_views):
-        # The offsets of the views need 64-bit integers.  The views of one batch can hold more than
-        # 2**31 values, because the sinogram is stored with all detector rows.
+        # These offsets need 64-bit integers, because one batch can hold more than 2**31 values.
         pix_base = v.to(tl.int64) * num_pixels + p_offs
         n_p = tl.load(n_p_ptr + pix_base, mask=p_mask, other=0.0)
         centers = tl.load(centers_ptr + pix_base, mask=p_mask, other=0)
@@ -615,8 +612,8 @@ def _parallel_forward_view_batch_cost(num_pixels, num_value_cols, args):
 
     Each view uses 16 bytes per pixel for the arrays from
     ``_parallel_hfan_math``.  Each view also uses its output sinogram view with
-    the padded column count.  The kernel that sorts the pixels uses up to 20
-    more bytes per pixel in each view.
+    the padded column count.  For the kernel that sorts the pixels, the
+    function counts 20 more bytes per pixel in each view.
     """
     plane_bytes = (4 * int(args['num_channels'])
                    * padded_kernel_width(num_value_cols))
@@ -635,11 +632,10 @@ def _parallel_forward_view_peak_bytes(num_pixels, num_value_cols, args):
     forward projection kernel.  The memory estimate uses this value.  The view batch size uses
     :func:`_parallel_forward_view_batch_cost` instead.
 
-    For the kernel that sorts the pixels, the function counts 28 bytes per pixel in each view.  The
-    sort in :func:`_pixels_by_channel` also uses memory that this number does not contain.  The
-    measured peak was about 50 bytes (2026-12-27).  The kernel that loops over the channel taps
-    peaks at 20 bytes per pixel inside ``_parallel_hfan_math``.  Each view also uses its output
-    sinogram view.
+    For the kernel that sorts the pixels, the function counts 28 bytes per pixel in each view.  This
+    number is too small, because it leaves out the temporary memory of the sort in
+    :func:`_pixels_by_channel`.  The kernel that loops over the channel taps peaks at 20 bytes per
+    pixel inside ``_parallel_hfan_math``.  Each view also uses its output sinogram view.
     """
     pixel_bytes = 28 if sorted_forward_enabled() else 20
     # With zero pixels, the cost function returns the bytes of the sinogram view alone.

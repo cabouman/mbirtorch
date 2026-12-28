@@ -194,13 +194,13 @@ def compile_serialized():
 
 
 class KernelOrder:
-    """This class describes how the hand-written kernels store a sinogram in memory.
+    """This class describes the order in which the hand-written kernels store a sinogram.
 
-    A sinogram usually has the shape (views, rows, channels).  The kernels store it with the
-    shape (views, channels, ``stored_rows``), so that neighboring detector rows are adjacent in
-    memory.  The first detector row is the stored row ``first_row``.  All stored rows before the
-    first and after the last detector row hold zeros.  A back kernel can read these zeros where a
-    voxel projects outside the detector.
+    The usual order of a sinogram is (views, rows, channels).  The order of the kernels is
+    (views, channels, ``stored_rows``), so neighboring detector rows are adjacent in memory.  The
+    first detector row is the stored row ``first_row``.  The stored rows before the first and after
+    the last detector row are the rows of zeros.  A back kernel can read them where a voxel projects
+    outside the detector.
 
     Args:
         num_rows (int): The number of detector rows.
@@ -211,7 +211,7 @@ class KernelOrder:
     def __init__(self, num_rows, num_channels, row_margin):
         self.num_rows = int(num_rows)
         self.num_channels = int(num_channels)
-        # The first detector row and the end of each channel lie at a multiple of 16 rows.
+        # As for every width argument of a Triton kernel, both numbers are multiples of 16.
         self.first_row = padded_kernel_width(row_margin)
         self.stored_rows = self.first_row + padded_kernel_width(self.num_rows + int(row_margin))
 
@@ -226,17 +226,13 @@ class KernelOrder:
                            device=device)
 
     def stored(self, sinogram):
-        """This method returns a sinogram in this order.  ``sinogram`` has the shape
-        (views, rows, channels).
-
-        If ``sinogram`` is a view from :meth:`usual_view`, the method returns the stored sinogram
-        of this view.  Otherwise, the method makes a copy."""
+        """This method converts a sinogram from the usual order to the order of the kernels.  It
+        makes a copy only if ``sinogram`` is not a view from :meth:`usual_view`."""
         stored = self.stored_behind(sinogram)
         return self.stored_copy(sinogram) if stored is None else stored
 
     def stored_copy(self, sinogram):
-        """This method returns a copy of a sinogram that is stored in this order.  ``sinogram``
-        has the shape (views, rows, channels)."""
+        """This method copies a sinogram from the usual order to the order of the kernels."""
         if tuple(sinogram.shape[1:]) != (self.num_rows, self.num_channels):
             raise ValueError(
                 f'The sinogram or weights array has the shape {tuple(sinogram.shape)}, but the '
@@ -248,8 +244,8 @@ class KernelOrder:
         return stored
 
     def stored_behind(self, sinogram):
-        """This method returns the stored sinogram of a view from :meth:`usual_view`.  The method
-        returns None if ``sinogram`` is not such a view."""
+        """This method returns the stored sinogram of a view from :meth:`usual_view`.  It returns
+        None if ``sinogram`` is not such a view, or if its rows of zeros hold other values."""
         shape = (sinogram.shape[0], self.num_channels, self.stored_rows)
         strides = (self.num_channels * self.stored_rows, self.stored_rows, 1)
         start = sinogram.storage_offset() - self.first_row
@@ -263,10 +259,8 @@ class KernelOrder:
         return None if any(rows.any() for rows in self.rows_of_zeros(stored)) else stored
 
     def usual_view(self, stored):
-        """This method returns a view of ``stored`` with the shape (views, rows, channels).
-
-        ``stored`` is a sinogram that is stored in this order.  The view shares its memory and
-        leaves out the rows of zeros."""
+        """This method returns a view of ``stored`` in the usual order, without the rows of zeros.
+        ``stored`` is a sinogram in the order of the kernels."""
         return stored[:, :, self.first_row:self.first_row + self.num_rows].permute(0, 2, 1)
 
     def rows_of_zeros(self, stored):
@@ -297,8 +291,8 @@ class Projectors:
     # The default view batch size of a torch projection function when model.view_batch_size
     # is None.  A hand-written kernel supplies its own default instead.
     VIEW_BATCH_BODY_DEFAULT = 64
-    # The largest number of additional rows in the order of the kernels, as a fraction of the
-    # detector rows.  More additional rows would cost much memory and time.
+    # The largest number of rows of zeros in the order of the kernels, as a fraction of the number
+    # of detector rows.  More rows of zeros would cost too much memory and time.
     MAX_ADDED_ROWS = 0.25
 
     def _transient_budget_bytes(self, n_devices=None):
@@ -354,15 +348,11 @@ class Projectors:
 
     def kernel_order(self):
         """This method returns the :class:`KernelOrder` in which VCD should store its sinograms,
-        or None if VCD should store them with the shape (views, rows, channels).
+        or None if VCD should store them in the usual order.
 
-        The method returns None if one of the projection functions accepts only sinograms with
-        this shape.  It also returns None if the detector has so few rows that the order needs
-        more additional rows than ``MAX_ADDED_ROWS`` allows.
-
-        The attribute ``_kernel_order`` of a hand-written kernel is a function.  It returns the
-        order for a number of detector rows, a number of channels, and a ``det_row_radius``.  The
-        forward and the back kernel of a geometry use the same order."""
+        The method returns None if one of the projection functions accepts only the usual order.
+        It also returns None if the detector has so few rows that the order needs more rows of
+        zeros than ``MAX_ADDED_ROWS`` allows.  Both kernels of a geometry use the same order."""
         orders = [getattr(body, '_kernel_order', None) for body in self.model._view_batch_bodies()]
         if None in orders:
             return None
@@ -439,9 +429,8 @@ class Projectors:
             accumulate_into: An existing block with the shape of the output, or None.  If a
                 block is given, the method adds the projection to it and returns it.  If None,
                 the method allocates a new block.
-            kernel_order (KernelOrder, optional): If it is given, the output is stored in this
-                order.  The kernel then adds each batch of views into the output itself, so this
-                method does not copy the batches.
+            kernel_order (KernelOrder, optional): The order in which the output is stored.  If
+                None, the output has the shape below.
 
         Returns:
             A tensor of shape (v1 - v0, rows, num_channels) on the device of the input.  For
@@ -467,8 +456,7 @@ class Projectors:
                 extra = {'replace': True}
             elif out is None:
                 out = kernel_order.zeros(v1 - v0, band_values.device)
-            # The whole output exists while each batch computes its geometry arrays.  Batches of
-            # equal size keep the largest of these arrays small.
+            # Batches of equal size keep the geometry arrays of the largest batch small.
             num_batches = max(1, math.ceil((v1 - v0) / vb_size))
             vb_size = max(1, math.ceil((v1 - v0) / num_batches))
         for v in range(v0, v1, vb_size):

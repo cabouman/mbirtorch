@@ -31,8 +31,7 @@ from .triton_cone import (_COMPILED_LAUNCH_KEYS, _atomic_add, _back_slice_ranges
 _F32 = torch.float32
 
 MULTIAXIS_BACK_NUM_WARPS = 4
-# One thread of the back kernel computes at most this many slices.  With 16 slices, the kernel
-# is slower on an H100 (2026-12-26).
+# One thread of the back kernel computes at most this many slices.
 MULTIAXIS_BACK_MAX_GROUPS = 8
 MULTIAXIS_BACK_NUM_STAGES = 1
 # The number of views in a batch when the model's view_batch_size is None.
@@ -395,9 +394,8 @@ def _multiaxis_forward_kernel(n_p_ptr, centers_ptr, m0_ptr,
     count.  The kernel masks pixels with index ``num_pixels`` or greater.  It reads only the first
     ``num_valid_slices`` of the ``band_len`` slices in ``values``.
 
-    ``VIEW_GROUP`` consecutive programs compute the same pixels in different views.  The GPU
-    runs them at about the same time.  They read nearly the same voxels, so the L2 cache can
-    serve many of the reads.
+    ``VIEW_GROUP`` consecutive programs compute the same pixels in different views, so the L2
+    cache can serve many of their reads.
     """
     v = tl.program_id(1) * VIEW_GROUP + tl.program_id(0) % VIEW_GROUP
     if v >= num_views:                     # The last group can have fewer views.

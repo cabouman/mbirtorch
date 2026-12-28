@@ -88,23 +88,22 @@ replaces, so the driver runs both kinds without change.  Parallel beam, cone bea
 parallel beam each have a forward and a back kernel, in ``triton_parallel.py``,
 ``triton_cone.py``, and ``triton_multiaxis.py``.  Translation has none.
 
-The kernels store a sinogram in another order than the rest of the code, so that neighboring
-detector rows are adjacent in memory.  The class ``KernelOrder`` in ``projectors.py`` describes
-this order.  The reconstruction can store its sinograms in the same order.  It then needs no copy
-of the sinogram for each projection.  A geometry supports this if it meets four conditions:
+The kernels store a sinogram in the order that the class ``KernelOrder`` in ``projectors.py``
+describes.  In this order, neighboring detector rows are adjacent in memory.  A reconstruction can
+also store its sinograms in the order of the kernels, and its projections then copy no sinogram.  A
+geometry supports this if it meets three conditions:
 
-- Both kernels have the attribute ``_kernel_order``.  This is a function that returns the
-  ``KernelOrder`` for a number of detector rows, a number of channels, and a ``det_row_radius``.
-- ``_view_batch_args`` returns a value with the name ``det_row_radius``.
+- Both kernels have the attribute ``_kernel_order``.  This is a function of the number of detector
+  rows, the number of channels, and ``det_row_radius``, and it returns the ``KernelOrder``.
 - Both kernels accept the argument ``kernel_order``.  If it is given, the back kernel reads a
-  sinogram in this order.  The forward kernel adds its result to the array ``accumulate_into``,
-  which is stored in this order.
-- The back kernel applies ``slice_start`` and ``band_slices`` if ``kernel_order`` is given.  This
-  also holds for a geometry with ``rows_track_slices`` True.
+  sinogram in this order, and the forward kernel adds its result to the sinogram
+  ``accumulate_into`` in this order.
+- The back kernel applies ``slice_start`` and ``band_slices`` if ``kernel_order`` is given, also in
+  a geometry with ``rows_track_slices`` True.
 
-A forward kernel can also have the attribute ``_can_replace``.  It then accepts the argument
-``replace``.  If this argument is True, the kernel replaces the values in ``accumulate_into``, so
-the driver does not need to set a new sinogram to zero.
+A forward kernel with the attribute ``_can_replace`` accepts the argument ``replace``.  If it is
+True, the kernel replaces the values in ``accumulate_into``.  The driver then does not need to set
+a new sinogram to zero.
 
 A kernel is used only after two checks pass, both in ``kernel_availability.py``.  Once per
 process, a small Triton kernel is compiled and run to confirm that Triton works on the machine.

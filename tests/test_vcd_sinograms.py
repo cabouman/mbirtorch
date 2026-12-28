@@ -1,8 +1,8 @@
 """These tests check the sinogram arrays that the VCD loop holds on the devices.
 
-The hand-written kernels store a sinogram in their own order, which :class:`KernelOrder`
-describes.  The tests compare results in this order with results in the usual order.  On the
-CPU, they use the torch projection functions, which a small wrapper lets accept this order.
+The tests compare results in the order of the kernels with results in the usual order.  The class
+:class:`KernelOrder` describes both orders.  On the CPU, the tests use the torch projection
+functions, and a small wrapper makes these functions accept the order of the kernels.
 """
 
 import functools
@@ -46,7 +46,7 @@ MAX_ADDED_ROWS = Projectors.MAX_ADDED_ROWS
 @pytest.fixture(autouse=True)
 def order_of_the_kernels_for_small_detectors(monkeypatch):
     """The detectors of these tests have few rows, so mbirtorch would keep the usual order.  This
-    fixture removes the limit on the additional rows."""
+    fixture removes the limit on the rows of zeros."""
     monkeypatch.setattr(Projectors, 'MAX_ADDED_ROWS', np.inf)
 
 
@@ -68,7 +68,7 @@ def _with_kernel_order(forward, back, kernel_order_function):
             assert not any(rows.any() for rows in kernel_order.rows_of_zeros(sinogram))
             sinogram = kernel_order.usual_view(sinogram)
             if back is _parallel_back_view_batch:
-                # In ordinary parallel beam, the slices are the detector rows.
+                # In parallel beam, the slices are the detector rows.
                 start, count = args.pop('slice_start'), args.pop('band_slices')
                 sinogram = sinogram[:, start:None if count is None else start + count]
         return back(sinogram, pixel_indices, view_params, **args)
@@ -76,7 +76,7 @@ def _with_kernel_order(forward, back, kernel_order_function):
     for function in (forward_with_kernel_order, back_with_kernel_order):
         function._kernel_order = kernel_order_function
         function._mbirtorch_no_compile = True
-    # Only the kernel of ordinary parallel beam can replace the values of the output.
+    # Only the parallel beam kernel can replace the values of the output.
     forward_with_kernel_order._can_replace = forward is _parallel_forward_view_batch
     return forward_with_kernel_order, back_with_kernel_order
 
@@ -127,7 +127,7 @@ def _rel_max(out, ref):
     # The back kernels of cone beam and of multiaxis parallel beam need three rows of zeros on
     # each side of the detector rows.  They store 16 rows before the first detector row.
     ('cone', 7, 32), ('cone', 136, 160), ('multiaxis', 7, 32),
-    # The kernels of ordinary parallel beam only need a multiple of 16 rows.
+    # The parallel beam kernels only need a multiple of 16 rows.
     ('parallel', 7, 16), ('parallel', 136, 144)])
 def test_projections_accept_the_order_of_the_kernels(geometry, num_rows, stored_rows, devices):
     shape = (9, num_rows, 8)
@@ -189,7 +189,7 @@ def test_kernel_order_needs_both_kernels():
                                                            ('parallel', 1, 16)])
 def test_vcd_keeps_the_usual_order_for_few_detector_rows(geometry, few_rows, enough_rows,
                                                          monkeypatch):
-    # For few detector rows, the order of the kernels needs several times as much memory.
+    # For few detector rows, the order of the kernels needs too many rows of zeros.
     monkeypatch.setattr(Projectors, 'MAX_ADDED_ROWS', MAX_ADDED_ROWS)
     for num_rows, has_order in ((few_rows, False), (enough_rows, True)):
         model = _small_model((9, num_rows, 8), geometry=geometry)
@@ -217,7 +217,7 @@ def test_stored_sinogram_behind_a_view():
     stored = kernel_order.stored_copy(sinogram)
     view = kernel_order.usual_view(stored)
     assert torch.equal(view, sinogram)
-    # The method finds the memory behind a view of all views and of a block of views.
+    # The method finds the stored sinogram of all views and of a block of views.
     assert kernel_order.stored_behind(view).data_ptr() == stored.data_ptr()
     assert torch.equal(kernel_order.stored_behind(view[2:5]), stored[2:5])
     # These arrays have another order or another type.
@@ -346,7 +346,7 @@ def test_vcd_loop_copies_no_sinogram(geometry, monkeypatch, copied_sinograms):
 @pytest.mark.parametrize('devices', [['cpu'], ['cpu'] * 2])
 def test_vcd_continues_an_earlier_run_without_a_copy(devices, monkeypatch, copied_sinograms):
     # The error sinogram of the earlier run is already in the order of the kernels.  The prepared
-    # weights have the usual shape, so each run copies them once on each device.
+    # weights are in the usual order, so each run copies them once on each device.
     _, sinogram, weights = _phantom_sinogram_and_weights((9, 7, 8))
 
     def run(model):
@@ -370,7 +370,7 @@ def test_vcd_continues_an_earlier_run_without_a_copy(devices, monkeypatch, copie
 
 @pytest.mark.parametrize('name', ['sparse_forward_project', 'vcd_partition_iterator'])
 def test_vcd_keeps_the_usual_order_if_a_method_is_replaced(name, copied_sinograms):
-    # The new method has the arguments that it had before kernel_order existed.
+    # The new method does not accept the argument kernel_order.
     parent = getattr(mbirtorch.ParallelBeamModel, name)
     signature = inspect.signature(parent)
     signature = signature.replace(parameters=[
@@ -459,7 +459,7 @@ def test_vcd_keeps_the_usual_order_if_memory_is_short(enough_memory, set_memory,
 
 
 def test_prepared_weights_need_no_more_memory(set_memory, copied_sinograms):
-    # The prepared weights have the usual shape.  A recon with enough memory copies them once.
+    # The prepared weights are in the usual order.  A recon with enough memory copies them once.
     _, sinogram, weights = _phantom_sinogram_and_weights((9, 7, 8))
     model, recons = _small_model((9, 7, 8)), []
     set_memory(model, [True])

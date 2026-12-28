@@ -22,7 +22,7 @@ The forward kernel scatters with float atomics, so its sums are reordered from
 launch to launch and it is not bit-reproducible; 1e-5 covers that too.
 
 Every test here launches a kernel, so it needs CUDA and skips without it.  The
-exceptions are the four tests that use _use_fake_gpu.
+exceptions are the tests that use _use_fake_gpu.
 """
 
 import itertools
@@ -245,15 +245,14 @@ def test_cone_back_kernel_pixel_padding(num_pixels):
 def test_cone_back_kernel_number_of_slices(num_slices, small_launch_voxels, monkeypatch):
     # The sizes of the programs and the number of launches depend on the number of slices.  If
     # small_launch_voxels is 0, this small problem runs the programs of a large launch.  Together,
-    # the cases run every size of program that one of these kernels uses with this footprint.
+    # the cases run every size of program that the cone kernel uses with this footprint.
     monkeypatch.setattr(triton_cone, 'BACK_SMALL_LAUNCH_VOXELS', small_launch_voxels)
     model = _cone_model(shape=(3, num_slices, 12))
     sinogram, pixel_indices, view_params, args = _body_inputs(model)
     reference = _cone_back_view_batch(sinogram, pixel_indices, view_params, **args)
     kernel_out = _cone_back_view_batch_triton(sinogram, pixel_indices, view_params, **args)
-    # The weight of a tap is computed from a row coordinate, which is as large as the number of
-    # rows.  The kernel and the torch function round this float32 number in different ways.  With
-    # 600 rows, the weights then differ by up to about 4e-5.
+    # The rounding error of a row coordinate grows with the number of rows, so this tolerance is
+    # larger than for a small detector.
     assert _rel_max(kernel_out, reference) <= 1e-4
     # A second call adds the same values to the output, in every launch.
     expected = 2 * kernel_out
@@ -319,7 +318,7 @@ def test_forward_num_warps(monkeypatch):
 
 def test_forward_grid(monkeypatch):
     # In this test, a program has 512 threads for 8 pixels.  With groups of 4 views, 2 ** 24 pixels
-    # need as many threads as HIP does not support.
+    # need 2 ** 32 threads, which HIP does not support.
     for backend, num_pixels, expected_group in (("hip", 2 ** 24 - 8, 4), ("hip", 2 ** 24, 1),
                                                 ("cuda", 2 ** 24, 4)):
         _use_fake_gpu(monkeypatch, backend=backend, warp_size=64)

@@ -434,7 +434,7 @@ def test_parallel_forward_kernels_add_into_a_stored_sinogram(sorted_forward, num
 
 
 # ── the forward kernel that sorts the pixels by channel ─────────
-# This kernel is the default, so every forward test above already uses it.  The tests below reach
+# This kernel is the default, so most forward tests above already use it.  The test below reaches
 # the cases that the small shapes do not reach.
 
 

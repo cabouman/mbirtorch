@@ -3,7 +3,7 @@ whether each kernel gives the same values as the torch code that it replaces.
 
 Every check returns (usable, reason) and never raises an error.  The first check compiles
 and runs a trivial kernel once per process.  Each kernel check, such as
-:func:`cone_back_kernel_usable`, compares one kernel with its torch code on a tiny problem.
+:func:`cone_back_kernel_usable`, compares one kernel with its torch code on a small problem.
 The kernel check runs on the device that will run the kernel.  When a check fails, the
 caller uses the torch code.  The ``_view_batch_bodies`` method of each geometry chooses
 which code runs.
@@ -28,8 +28,7 @@ ENABLE_PFWD_ENV_VAR = 'MBIRTORCH_ENABLE_TRITON_PFWD'
 SELF_CHECK_REL_TOL = 1e-4
 
 # The test problems of the kernel checks have this number of views, detector rows, and detector
-# channels.  With this size, the checks run the largest programs of all kernels, which a large scan
-# needs.
+# channels.  The problems are large enough to run the largest programs of each kernel.
 SELF_CHECK_SHAPE = (4, 400, 56)
 
 # The result of the first check is cached, because it cannot change within a process.
@@ -109,7 +108,7 @@ def cone_back_kernel_usable(model):
     back projection may replace the torch version on ``model.torch_device``.
 
     The function first requires :func:`triton_available` to pass.  It then compares the two
-    versions on a tiny problem with coeff_power 1 and 2.  The largest relative difference
+    versions on a small problem with coeff_power 1 and 2.  The largest relative difference
     must be at most :data:`SELF_CHECK_REL_TOL`.  The function caches the result for each
     device.  With several devices, the check runs on device 0.
     """
