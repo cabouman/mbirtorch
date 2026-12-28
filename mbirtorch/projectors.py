@@ -335,7 +335,9 @@ class Projectors:
             """
             bound = maybe_compile(body, use_compile, instance_key=i)
             if min_width > 1 and bound is not body:
+                float_geometry = bound._mbirtorch_float_geometry
                 bound = pad_narrow(bound, min_width)
+                bound._mbirtorch_float_geometry = float_geometry
             return bound
 
         self._fwd_body_per_dev = [
@@ -362,16 +364,19 @@ class Projectors:
         ``device``.  torch.compile compiles a function again for a new Python float, but not for a
         new value in a tensor.  A function with the attribute ``_mbirtorch_float_geometry`` gets
         the floats."""
-        args = self.model._view_batch_args()
+        args = dict(self.model._view_batch_args())
         if (not self.model.compile_enabled or getattr(body, '_mbirtorch_no_compile', False)
                 or getattr(body, '_mbirtorch_float_geometry', False)):
             return args
         for name, value in args.items():
             if isinstance(value, float):
-                # Each copy of a number to a GPU takes time, so the tensors are kept.
+                # Each copy of a number to a GPU takes time, so the tensors are kept.  A tensor made
+                # in inference mode could not be used later in a computation with gradients.
                 key = (name, value, device)
                 if key not in self._geometry_tensors:
-                    self._geometry_tensors[key] = torch.tensor(value, dtype=_F32, device=device)
+                    with torch.inference_mode(False):
+                        self._geometry_tensors[key] = torch.tensor(value, dtype=_F32,
+                                                                   device=device)
                 args[name] = self._geometry_tensors[key]
         return args
 

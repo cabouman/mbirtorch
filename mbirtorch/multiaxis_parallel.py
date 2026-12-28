@@ -256,7 +256,7 @@ class MultiAxisParallelModel(TomographyModel):
         gp_names = ['delta_det_row', 'delta_det_channel', 'det_row_offset',
                     'det_channel_offset', 'delta_voxel', 'voxel_row_aspect',
                     'voxel_slice_aspect', 'recon_slice_offset']
-        # torch.compile compiles again for a new int, so each value becomes a float.
+        # Projectors._geometry_args converts only floats to tensors, so each value becomes a float.
         (ddr, ddc, dro, dco, dv, vra, vsa, rso) = [
             1.0 * value for value in self.get_params(gp_names)]
         sinogram_shape = self.get_params('sinogram_shape')

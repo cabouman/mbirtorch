@@ -46,10 +46,12 @@ The two projection functions must be module-level functions, not methods.  The d
 each one with ``torch.compile`` once per device and caches the compiled instances.  If
 compilation fails, the function runs uncompiled, and the failure is recorded.
 
-A compiled function gets each float of ``_view_batch_args`` as a tensor with one element.  A new
-value of a parameter then does not make torch compile the function again.  In some functions,
-these tensors raise the peak memory.  Such a function can have the attribute
-``_mbirtorch_float_geometry`` with the value True, and it then gets the floats.
+The driver passes each float of ``_view_batch_args`` to a compiled function as a tensor with one
+element.  A new parameter value then does not make torch compile the function again.  Use torch
+operations on these values, because functions such as ``math.sqrt`` need Python numbers.  Convert
+each length and offset to a float in ``_view_batch_args``, because the driver does not convert
+integers.  If a function needs Python numbers, or if the tensors raise its peak memory, set its
+attribute ``_mbirtorch_float_geometry`` to True.  The function then gets the floats.
 
 The driver divides the views into batches and calls a projection function once per batch.  The
 model parameter ``view_batch_size`` sets the batch, and the driver reduces it when the memory

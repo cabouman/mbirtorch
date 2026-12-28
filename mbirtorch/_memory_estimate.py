@@ -20,6 +20,7 @@ import torch
 
 from . import _sharding, tomography_utils
 from ._utils import padded_kernel_width
+from .vcd_utils import neighbor_pair_rows
 
 _F32_BYTES = 4
 _INT64_BYTES = 8
@@ -63,18 +64,6 @@ DENOISE_HALO_COLUMNS = 4
 # values set the chunk size for all of them.
 L1_CHUNK_BYTES = 16 * 2 ** 20
 L1_MAX_CHUNKS = 1024
-
-
-def neighbor_pair_rows(num_subset_pixels, granularity):
-    """This function returns an upper estimate of the number of rows of one direction of the
-    pair list of a subset, from :func:`vcd_utils.gen_neighbor_pair_lists`.
-
-    A pixel has its neighbor in the same subset with probability about 1 / granularity.  The
-    list is padded to the longest list of the partition, so the estimate adds a margin.
-    """
-    granularity = max(1, int(granularity))
-    num_subset_pixels = int(num_subset_pixels)
-    return min(num_subset_pixels, math.ceil(1.25 * num_subset_pixels / granularity) + 64)
 
 
 def neighbor_pair_list_bytes(num_subset_pixels, granularity):

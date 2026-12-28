@@ -2312,10 +2312,9 @@ class TomographyModel(ParameterHandler):
         ``qggmrf_params`` is (b, sigma_x, p, q, T).
 
         If ``device`` is given, fm_constant and sigma_x are tensors on this device.  A compiled
-        function should get these tensors, because torch.compile compiles a function again for a
-        new Python float, but not for a new value in a tensor.  If ``device`` is None, both are
-        floats.  A function that is not compiled runs faster with the floats, because every
-        operation on a tensor starts a kernel of its own on a GPU."""
+        function should get these tensors, because torch.compile compiles it again for a new float.
+        If ``device`` is None, both are floats.  A function that is not compiled is faster on a GPU
+        with the floats."""
         sigma_y, qggmrf_nbr_wts, sigma_x, p, q, T = self.get_params(
             ['sigma_y', 'qggmrf_nbr_wts', 'sigma_x', 'p', 'q', 'T'])
 
@@ -2619,8 +2618,8 @@ class TomographyModel(ParameterHandler):
         subset_indices = draw.permutation(partition.shape[0])
 
         for index in subset_indices:
-            # torch.compile compiles a view that starts inside a larger array separately, so each
-            # subset is copied.
+            # Without this copy, torch.compile compiles again for a subset that starts inside
+            # ``partition``.
             subset = torch.as_tensor(partition[index]).clone()
             (flat_recon, error_sinogram, l1_for_subset, alpha_for_subset,
              delta_sumsq_subset) = vcd_subset_updater(flat_recon, error_sinogram, subset,

@@ -6,6 +6,7 @@ with a fixed seed must draw the same subsets in the same order.  For this reason
 the random calls must not change.
 """
 
+import math
 import warnings
 
 import numpy as np
@@ -201,6 +202,25 @@ def gen_set_of_pixel_partitions(recon_shape, granularity, device=None, use_ror_m
     return partitions
 
 
+# The pair lists of a partition get room for a random number of pairs: the expected number, plus
+# this many standard deviations, plus this many pairs.
+PAIR_LIST_MARGIN_STDS = 6
+PAIR_LIST_MARGIN_PAIRS = 16
+
+
+def neighbor_pair_rows(num_subset_pixels, granularity):
+    """This function returns the length of the lists from :func:`gen_neighbor_pair_lists` for one
+    direction.  The length depends only on the size of the subsets, because torch.compile compiles
+    a function again for a new length.
+
+    A pixel has its neighbor in the same subset with probability about 1 / granularity.
+    """
+    num_subset_pixels = int(num_subset_pixels)
+    expected_pairs = num_subset_pixels / max(1, int(granularity))
+    margin = PAIR_LIST_MARGIN_STDS * math.sqrt(expected_pairs) + PAIR_LIST_MARGIN_PAIRS
+    return min(num_subset_pixels, math.ceil(expected_pairs + margin))
+
+
 def gen_neighbor_pair_lists(partition, recon_shape):
     """
     This function lists, for each subset of a partition, the pairs of neighboring pixels with
@@ -237,7 +257,9 @@ def gen_neighbor_pair_lists(partition, recon_shape):
 
     def padded(pair_lists):
         counts = np.array([len(pairs) for pairs in pair_lists], dtype=np.int64)
-        array = np.zeros((len(pair_lists), int(counts.max(initial=0)), 2), dtype=np.int32)
+        max_pairs = max(int(counts.max(initial=0)),
+                        neighbor_pair_rows(subsets.shape[1], subsets.shape[0]))
+        array = np.zeros((len(pair_lists), max_pairs, 2), dtype=np.int32)
         for k, pairs in enumerate(pair_lists):
             array[k, :len(pairs)] = pairs
         return array, counts
