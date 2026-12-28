@@ -28,8 +28,8 @@ def count_compiled_versions():
 
 def reconstruct(method, scale):
     """This function runs a small reconstruction or denoising problem.  Each value of ``scale``
-    gives different data, regularization parameters, and detector offset."""
-    np.random.seed(0)
+    gives different data, regularization parameters, detector offset, and pixel partitions."""
+    np.random.seed(round(100 * scale))
     if method.startswith('denoise'):
         shape = (16, 16, 4)
         noise = np.random.default_rng(0).standard_normal(shape)

@@ -218,7 +218,7 @@ class ParallelBeamModel(TomographyModel):
     def _view_batch_args(self):
         gp_names = ['delta_det_channel', 'det_channel_offset', 'delta_voxel',
                     'voxel_row_aspect']
-        # torch.compile compiles again for a new int, so each value becomes a float.
+        # Projectors._geometry_args converts only floats to tensors, so each value becomes a float.
         delta_det_channel, det_channel_offset, delta_voxel, voxel_row_aspect = [
             1.0 * value for value in self.get_params(gp_names)]
         num_channels = self.get_params('sinogram_shape')[2]

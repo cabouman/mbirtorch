@@ -144,9 +144,8 @@ def _translation_forward_view_batch(values, pixel_indices, view_params_batch,
     return acc.permute(0, 2, 1)
 
 
-# With the geometry values as tensors, torch.compile stores two more arrays of full size in this
-# function, and its peak memory doubles.  This function therefore gets the geometry values as
-# floats.  A new distance or detector offset can then make torch compile it again.
+# This function gets the geometry values as floats, because its compiled form needs much more memory
+# with tensors.  A new geometry value can therefore make torch compile it again.
 _translation_forward_view_batch._mbirtorch_float_geometry = True
 
 
@@ -290,7 +289,7 @@ class TranslationModel(TomographyModel):
         gp_names = ['delta_det_row', 'delta_det_channel', 'det_row_offset',
                     'det_channel_offset', 'source_detector_dist', 'delta_voxel',
                     'voxel_row_aspect', 'voxel_slice_aspect']
-        # torch.compile compiles again for a new int, so each value becomes a float.
+        # Projectors._geometry_args converts only floats to tensors, so each value becomes a float.
         (ddr, ddc, dro, dco, sdd, dv, vra, vsa) = [
             1.0 * value for value in self.get_params(gp_names)]
         sinogram_shape = self.get_params('sinogram_shape')
