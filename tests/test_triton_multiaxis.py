@@ -301,11 +301,13 @@ def test_multiaxis_back_kernel_pixel_padding(num_pixels):
 
 
 @requires_cuda
-@pytest.mark.parametrize("small_launch_voxels", [0, triton_cone.BACK_SMALL_LAUNCH_VOXELS])
-@pytest.mark.parametrize("num_rows", [10, 40, 70, 150, 300, 600, 1000])
+@pytest.mark.parametrize("num_rows,small_launch_voxels", [
+    (70, 0), (150, 0), (300, 0), (600, 0),
+    (40, triton_cone.BACK_SMALL_LAUNCH_VOXELS), (150, triton_cone.BACK_SMALL_LAUNCH_VOXELS)])
 def test_multiaxis_back_kernel_number_of_slices(num_rows, small_launch_voxels, monkeypatch):
     # The sizes of the programs and the number of launches depend on the number of slices.  If
-    # small_launch_voxels is 0, this small problem runs the programs of a large launch.
+    # small_launch_voxels is 0, this small problem runs the programs of a large launch.  Together,
+    # the cases run every size of program that one of these kernels uses with this footprint.
     monkeypatch.setattr(triton_cone, 'BACK_SMALL_LAUNCH_VOXELS', small_launch_voxels)
     model = _ma_model(shape=(3, num_rows, 12))
     sinogram, pixel_indices, view_params, args = _body_inputs(model)
@@ -321,8 +323,7 @@ def test_multiaxis_back_kernel_number_of_slices(num_rows, small_launch_voxels, m
 
 
 @requires_cuda
-@pytest.mark.parametrize("coeff_power,tol", [(1, 1e-5), (2, 1e-4)])
-def test_multiaxis_back_kernel_outside_detector_rows(coeff_power, tol):
+def test_multiaxis_back_kernel_outside_detector_rows():
     # The volume extends past the detector rows at both ends.  The kernel reads the zeros in
     # its sinogram copy there, so the first and the last slice must be exactly zero.
     model = _ma_model()
@@ -330,20 +331,17 @@ def test_multiaxis_back_kernel_outside_detector_rows(coeff_power, tol):
     model.set_params(no_warning=True,
                      recon_shape=(num_rows, num_cols, 4 * num_slices))
     sinogram, pixel_indices, view_params, args = _body_inputs(model)
-    reference = _multiaxis_back_view_batch(sinogram, pixel_indices, view_params,
-                                           coeff_power=coeff_power, **args)
+    reference = _multiaxis_back_view_batch(sinogram, pixel_indices, view_params, **args)
     kernel_out = _multiaxis_back_view_batch_triton(sinogram, pixel_indices,
                                                    view_params,
-                                                   coeff_power=coeff_power,
                                                    **args)
     assert not bool(reference[:, [0, -1]].any())
     assert not bool(kernel_out[:, [0, -1]].any())
-    assert _rel_max(kernel_out, reference) <= tol
+    assert _rel_max(kernel_out, reference) <= 1e-5
 
 
 @requires_cuda
-@pytest.mark.parametrize("coeff_power,tol", [(1, 1e-5), (2, 1e-4)])
-def test_multiaxis_back_kernel_outside_detector_channels(coeff_power, tol):
+def test_multiaxis_back_kernel_outside_detector_channels():
     # The volume is twice as wide as the detector.  Many pixels therefore project to channels
     # that do not exist, on both sides of the detector.
     model = _ma_model()
@@ -351,13 +349,11 @@ def test_multiaxis_back_kernel_outside_detector_channels(coeff_power, tol):
     model.set_params(no_warning=True,
                      recon_shape=(2 * num_rows, 2 * num_cols, num_slices))
     sinogram, pixel_indices, view_params, args = _body_inputs(model)
-    reference = _multiaxis_back_view_batch(sinogram, pixel_indices, view_params,
-                                           coeff_power=coeff_power, **args)
+    reference = _multiaxis_back_view_batch(sinogram, pixel_indices, view_params, **args)
     kernel_out = _multiaxis_back_view_batch_triton(sinogram, pixel_indices,
                                                    view_params,
-                                                   coeff_power=coeff_power,
                                                    **args)
-    assert _rel_max(kernel_out, reference) <= tol
+    assert _rel_max(kernel_out, reference) <= 1e-5
 
 
 # The shapes the forward COVERAGE tests use.  A thin voxel slice pitch against

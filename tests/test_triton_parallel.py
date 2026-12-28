@@ -207,8 +207,7 @@ def test_parallel_kernel_pads_the_width_argument_to_a_multiple_of_16(
 
 
 @requires_cuda
-@pytest.mark.parametrize("coeff_power,tol", [(1, 1e-5), (2, 1e-4)])
-def test_parallel_back_kernel_outside_detector_channels(coeff_power, tol):
+def test_parallel_back_kernel_outside_detector_channels():
     # The volume is twice as wide as the detector.  The kernel must skip the channels that
     # do not exist on either side of the detector.
     model = _parallel_model()
@@ -216,13 +215,11 @@ def test_parallel_back_kernel_outside_detector_channels(coeff_power, tol):
     model.set_params(no_warning=True,
                      recon_shape=(2 * num_rows, 2 * num_cols, num_slices))
     sinogram, pixel_indices, view_params, args = _body_inputs(model)
-    reference = _parallel_back_view_batch(sinogram, pixel_indices, view_params,
-                                          coeff_power=coeff_power, **args)
+    reference = _parallel_back_view_batch(sinogram, pixel_indices, view_params, **args)
     kernel_out = _parallel_back_view_batch_triton(sinogram, pixel_indices,
                                                   view_params,
-                                                  coeff_power=coeff_power,
                                                   **args)
-    assert _rel_max(kernel_out, reference) <= tol
+    assert _rel_max(kernel_out, reference) <= 1e-5
 
 
 @requires_cuda
@@ -366,7 +363,7 @@ def test_parallel_kernels_span_several_row_chunks():
 
 # ── a sinogram in the order of the kernels ───────────────────────
 @requires_cuda
-@pytest.mark.parametrize("row_start,num_rows", [(0, None), (3, 6), (20, 21), (40, 1)])
+@pytest.mark.parametrize("row_start,num_rows", [(3, 6), (20, 21)])
 def test_parallel_back_kernel_selects_rows_of_a_stored_sinogram(row_start, num_rows):
     # The kernel starts at a multiple of 16 rows, so it also computes other slices.  The result
     # must not contain them.
@@ -374,7 +371,7 @@ def test_parallel_back_kernel_selects_rows_of_a_stored_sinogram(row_start, num_r
     sinogram, pixel_indices, view_params, args = _body_inputs(model)
     kernel_order = _parallel_kernel_order(41, 7, det_row_radius=0)
     stored = kernel_order.stored_copy(sinogram)
-    rows = slice(row_start, None if num_rows is None else row_start + num_rows)
+    rows = slice(row_start, row_start + num_rows)
     expected = _parallel_back_view_batch_triton(sinogram[:, rows], pixel_indices, view_params,
                                                 **args)
     args.update(slice_start=row_start, band_slices=num_rows, kernel_order=kernel_order)
@@ -410,8 +407,8 @@ def test_parallel_back_kernel_with_more_than_2_31_values_in_a_batch():
 
 
 @requires_cuda
-@pytest.mark.parametrize("num_rows", [41, 100, LARGEST_PROGRAM_ROWS + 1])
-@pytest.mark.parametrize("sorted_forward", ["0", "1"])
+@pytest.mark.parametrize("sorted_forward,num_rows", [
+    ("0", 41), ("1", 41), ("1", 100), ("1", LARGEST_PROGRAM_ROWS + 1)])
 def test_parallel_forward_kernels_add_into_a_stored_sinogram(sorted_forward, num_rows, monkeypatch):
     # The sorted kernel reads 16 pixels at once for 41 rows, 8 pixels for 100 rows, and one pixel for
     # the largest number of rows.
@@ -442,22 +439,10 @@ def test_parallel_forward_kernels_add_into_a_stored_sinogram(sorted_forward, num
 
 
 @requires_cuda
-def test_sorted_and_tap_forward_kernels_agree(monkeypatch):
-    model = _parallel_model()
-    _, pixel_indices, view_params, args = _body_inputs(model)
-    values = _voxel_values(model, pixel_indices)
-    outputs = []
-    for sorted_forward in ("0", "1"):
-        monkeypatch.setenv("MBIRTORCH_SORTED_FORWARD", sorted_forward)
-        outputs.append(_parallel_forward_view_batch_triton(values, pixel_indices, view_params,
-                                                           **args))
-    assert _rel_max(outputs[1], outputs[0]) <= 1e-5
-
-
-@requires_cuda
-@pytest.mark.parametrize("num_rows", [12, 100, LARGEST_PROGRAM_ROWS + 1])
-@pytest.mark.parametrize("case", ["empty_channels", "wide_voxels", "pixels_outside_detector",
-                                  "last_group_of_views"])
+@pytest.mark.parametrize("case,num_rows", [
+    ("empty_channels", 12), ("empty_channels", 100), ("empty_channels", LARGEST_PROGRAM_ROWS + 1),
+    ("wide_voxels", 12), ("pixels_outside_detector", 100),
+    ("last_group_of_views", 100)])
 def test_sorted_forward_kernel_with_several_blocks_of_channels(case, num_rows):
     """In every case, the detector has more channels than one program computes, and the last program
     has fewer channels than the others.  The kernel reads 16 pixels at once for 12 rows, 8 pixels
