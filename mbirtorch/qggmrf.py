@@ -343,8 +343,8 @@ def qggmrf_edge_term(delta, pixel_indices, recon_shape, qggmrf_params, first_sli
     num_rows, num_cols = recon_shape[0], recon_shape[1]
     row_index = pixel_indices // num_cols
     col_index = pixel_indices % num_cols
-    # torch.compile computes the product of a float and a Boolean array in float64.  MPS has no
-    # float64, so torch prints a warning there.  The conversions to this data type prevent it.
+    # The Boolean arrays are converted to this type.  Otherwise, torch.compile uses float64, which
+    # MPS does not support.
     dtype = delta.dtype
     # Neighbor weight order is [row+1, row-1, col+1, col-1, slice+1, slice-1].
     edge_b = (b[0] * (row_index == num_rows - 1).to(dtype) + b[1] * (row_index == 0).to(dtype)
