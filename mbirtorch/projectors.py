@@ -451,7 +451,8 @@ class Projectors:
         extra = {}
         if kernel_order is not None:
             if out is None and getattr(fwd_body, '_can_replace', False):
-                # The kernel writes every value of a new output, so the output needs no zeros.
+                # A kernel adds its result to the output.  With the attribute _can_replace, it can
+                # also overwrite the output.  A new output then needs no zeros.
                 out = kernel_order.empty(v1 - v0, band_values.device)
                 extra = {'replace': True}
             elif out is None:
@@ -466,20 +467,20 @@ class Projectors:
                          slice_start=slice_start, plan=plan,
                          accumulate_into=out[v - v0:v - v0 + view_params_batch.shape[0]],
                          kernel_order=kernel_order, **extra, **args)
-                continue
-            block = fwd_body(
-                band_values, pixel_indices, view_params_batch,
-                slice_start=slice_start, plan=plan, **args)
-            if out is None:
-                out = torch.empty((v1 - v0,) + tuple(block.shape[1:]),
-                                  dtype=block.dtype, device=block.device)
-            rows = slice(v - v0, v - v0 + block.shape[0])
-            # The view batches cover disjoint rows of the block, so each row is written
-            # exactly once.
-            if adding:
-                out[rows].add_(block)
             else:
-                out[rows] = block
+                block = fwd_body(
+                    band_values, pixel_indices, view_params_batch,
+                    slice_start=slice_start, plan=plan, **args)
+                if out is None:
+                    out = torch.empty((v1 - v0,) + tuple(block.shape[1:]),
+                                      dtype=block.dtype, device=block.device)
+                rows = slice(v - v0, v - v0 + block.shape[0])
+                # The view batches cover disjoint rows of the block, so each row is written
+                # exactly once.
+                if adding:
+                    out[rows].add_(block)
+                else:
+                    out[rows] = block
         return out
 
     def sparse_back_project_view_range(self, local_sino, pixel_indices,
