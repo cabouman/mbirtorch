@@ -53,7 +53,7 @@ from on_disk_sweep import apply_model_options
 
 CONE_SINOGRAM_SHAPE = (48, 32, 40)       # views, detector rows, detector channels
 PARALLEL_SINOGRAM_SHAPE = (48, 24, 40)
-GPU_SCALE = 8                            # the factor from these detector sizes to those of a run on a GPU
+GPU_SCALE = 12                           # the factor from these detector sizes to those of a run on a GPU
 MAGNIFICATION = 2.0
 FAN_RATIO = 0.28                         # radius of the default volume over the distance from the source to the axis
 # The standard deviation of the noise, relative to the largest value of the sinogram.
