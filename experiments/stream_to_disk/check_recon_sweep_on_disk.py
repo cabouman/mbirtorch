@@ -21,13 +21,16 @@ scan and for a parallel-beam scan.  It runs ``recon_sweep_on_disk_cone.py`` and
             the CPU the two outputs must be equal.  On a GPU they must agree within the
             tolerance, because the GPU projections add their terms in an order that changes
             from run to run.
+  order     On a GPU, the solver must use the kernel order in every visit of the runs above.  The
+            projections on a CPU do not accept this order, so the check does not run on a CPU.
 
 A sweep of several slabs does not give the result of ``recon`` after the same number of
 iterations, so no check compares the two.  The study of the method showed on the CPU and on the
 GPU that the sweep converges to the result of ``recon``.
 
 The script prints one line for each check, and it ends with an error if a check fails.  By
-default it runs on the CPU without torch.compile, which takes about one minute.
+default it runs on the CPU without torch.compile, which takes about one minute.  On a GPU it uses
+larger scans, because mbirtorch uses the kernel order only for enough detector rows.
 """
 
 import argparse
@@ -50,6 +53,7 @@ from on_disk_sweep import apply_model_options
 
 CONE_SINOGRAM_SHAPE = (48, 32, 40)       # views, detector rows, detector channels
 PARALLEL_SINOGRAM_SHAPE = (48, 24, 40)
+GPU_SCALE = 8                            # the factor from these detector sizes to those of a run on a GPU
 MAGNIFICATION = 2.0
 FAN_RATIO = 0.28                         # radius of the default volume over the distance from the source to the axis
 # The standard deviation of the noise, relative to the largest value of the sinogram.
@@ -65,20 +69,22 @@ ONE_SLAB_STOP_PCT = 2.0
 TOLERANCE = 1e-4                         # largest accepted difference, relative to the largest value
 
 
-def distances():
-    """Return the options for the two distances of the cone-beam scan."""
-    source_iso_dist = 0.5 * CONE_SINOGRAM_SHAPE[2] / MAGNIFICATION / FAN_RATIO      # ALU, with a detector pitch of 1
+def distances(num_channels):
+    """Return the options for the two distances of a cone-beam scan with num_channels channels."""
+    source_iso_dist = 0.5 * num_channels / MAGNIFICATION / FAN_RATIO      # ALU, with a detector pitch of 1
     return ['--source-detector-dist', repr(MAGNIFICATION * source_iso_dist), '--source-iso-dist', repr(source_iso_dist)]
 
 
-# Each case has a name, the module of its script, the function of the script, the options of its
-# geometry, its weights, and the shape of its sinogram.
-CASES = [
-    ('cone beam', recon_sweep_on_disk_cone, recon_sweep_on_disk_cone.recon_sweep_on_disk_cone, distances(),
-     'transmission', CONE_SINOGRAM_SHAPE),
-    ('parallel beam', recon_sweep_on_disk_parallel, recon_sweep_on_disk_parallel.recon_sweep_on_disk_parallel, [],
-     'none', PARALLEL_SINOGRAM_SHAPE),
-]
+def test_cases(scale):
+    """Return the cases of the checks.  Each case has a name, the module of its script, the
+    function of the script, the options of its geometry, its weights, and the shape of its
+    sinogram.  scale multiplies the numbers of detector rows and channels."""
+    cone_shape, parallel_shape = ((views, scale * rows, scale * channels)
+                                  for views, rows, channels in (CONE_SINOGRAM_SHAPE, PARALLEL_SINOGRAM_SHAPE))
+    return [('cone beam', recon_sweep_on_disk_cone, recon_sweep_on_disk_cone.recon_sweep_on_disk_cone,
+             distances(cone_shape[2]), 'transmission', cone_shape),
+            ('parallel beam', recon_sweep_on_disk_parallel, recon_sweep_on_disk_parallel.recon_sweep_on_disk_parallel,
+             [], 'none', parallel_shape)]
 
 
 def scan_model(script, options, sinogram_shape):
@@ -121,10 +127,10 @@ def largest_difference(x, x_ref):
     return float(np.abs(x.astype(np.float64) - x_ref).max() / np.abs(x_ref).max())
 
 
-def iteration_count(output_path):
-    """Return the number of iterations in the record of the run of output_path."""
+def read_record(output_path):
+    """Return the record of the run of output_path."""
     with open(os.path.splitext(output_path)[0] + '_progress.json') as f:
-        return len(json.load(f)['iterations'])
+        return json.load(f)
 
 
 def record_sq_error(record, error_sino, work_dir, has_weights):
@@ -148,6 +154,7 @@ def main():
     common = ['--devices', args.devices] + ([] if args.compile else ['--compile-off'])
     warnings.simplefilter('ignore')
     rng = np.random.default_rng(SEED)
+    on_gpu = args.devices != 'cpu'
     failures = []
 
     def check(condition, message):
@@ -156,7 +163,9 @@ def main():
             print('    FAILED:', message)
 
     with tempfile.TemporaryDirectory() as folder:
-        for (name, script, function, geometry, weights, shape), error_slabs in zip(CASES, ERROR_SLABS):
+        for (name, script, function, geometry, weights, shape), error_slabs in zip(
+                test_cases(GPU_SCALE if on_gpu else 1), ERROR_SLABS):
+            records = []
             options = geometry + common
             model = scan_model(script, options, shape)
             sino = make_sinogram(model, rng)
@@ -181,7 +190,8 @@ def main():
                 results[seed] = (np.asarray(x_recon), int(recon_dict['recon_params']['num_iterations']))
             difference = largest_difference(x_sweep, results[SEED][0])
             control = largest_difference(x_sweep, results[CONTROL_SEED][0])
-            sweep_iterations, recon_iterations = iteration_count(one_path), results[SEED][1]
+            records.append(read_record(one_path))
+            sweep_iterations, recon_iterations = len(records[-1]['iterations']), results[SEED][1]
             check(difference <= TOLERANCE, f'{name}, one slab: the largest difference from recon is {difference:.2e}')
             check(sweep_iterations == recon_iterations,
                   f'{name}, one slab: the sweep ran {sweep_iterations} iterations, and recon ran {recon_iterations}')
@@ -198,6 +208,7 @@ def main():
                          max_iterations=SWEEP_ITERATIONS, stop_threshold_change_pct=0,
                          slices_per_section=-(-num_slices // error_slabs), work_dir=work_dir, seed=SEED,
                          keep_work_files=True)
+            records.append(record)
             x_error = read_npy_volume(error_path)
             error_sino = np.fromfile(os.path.join(work_dir, 'error_e.f32'), dtype=np.float32).reshape(sino.shape)
             work_volume = np.transpose(np.fromfile(os.path.join(work_dir, 'error_x.f32'), dtype=np.float32)
@@ -222,13 +233,21 @@ def main():
                     + section_option(num_slices, num_slabs)
                 run_script(script, sweep + ['--output', memory_path])
                 run_script(script, sweep + ['--output', files_path, '--work-dir', work_dir])
+                records += [read_record(memory_path), read_record(files_path)]
                 x_memory, x_files = np.load(memory_path), np.load(files_path)
                 difference = largest_difference(x_files, x_memory)
-                same = np.array_equal(x_memory, x_files) if args.devices == 'cpu' else difference <= TOLERANCE
+                same = difference <= TOLERANCE if on_gpu else np.array_equal(x_memory, x_files)
                 check(same, f'{name}, files: {num_slabs} slabs give an output with --work-dir that differs by '
                             f'{difference:.2e}')
                 print(f'{name}, files: with {num_slabs} slabs, the output with --work-dir differs from the output '
                       f'in host memory by {difference:.1e}')
+
+            # order: the order of the sinograms in the solver.
+            orders = [visit['kernel_order'] for record in records for entry in record['iterations']
+                      for visit in entry['visits']]
+            check(all(orders) or not on_gpu,
+                  f'{name}, order: {orders.count(False)} of {len(orders)} visits did not use the kernel order')
+            print(f'{name}, order: {orders.count(True)} of {len(orders)} visits used the kernel order')
 
     if failures:
         raise SystemExit(f'{len(failures)} check(s) failed')

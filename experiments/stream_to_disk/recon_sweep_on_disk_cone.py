@@ -19,8 +19,8 @@ weights with the shape of the sinogram.
 
 Slabs.  ``--slices-per-section`` sets the largest number of slices of a slab.  Without it, the
 script uses the smallest number of slabs for which the memory check of the package accepts the
-MBIR reconstruction of every slab on the GPU.  On a device that is not a GPU,
-``--slices-per-section`` is required.
+MBIR reconstruction of every slab on the GPU, with its sinograms in the kernel order (see
+on_disk_sweep.py).  On a device that is not a GPU, ``--slices-per-section`` is required.
 
 Iterations.  The script stops when the relative change of the volume in one iteration is below
 ``--stop-pct``, or after ``--max-iterations`` iterations.  These options have the defaults of

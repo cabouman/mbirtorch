@@ -48,8 +48,10 @@ recon_direct_on_disk_cone(model, 'sino.npy', 'recon.h5')
 The functions use two private functions of the package:
 `TomographyModel._fits_available_devices` is the memory check, and
 `mbirtorch.utilities._recon_attributes` gives the attributes of the HDF5 output.  The sweep
-scripts also use `TomographyModel._vcd_recon`, which runs the iterations of `recon`, and they
-replace `mbirtorch._sharding.exchange_qggmrf_halos` during each visit of a slab.
+scripts also use `TomographyModel._vcd_recon`, which runs the iterations of `recon`,
+`TomographyModel._vcd_kernel_order`, which chooses the order of its sinograms, and the class
+`mbirtorch.projectors.KernelOrder`.  They replace `mbirtorch._sharding.exchange_qggmrf_halos`
+during each visit of a slab.
 
 ## What the reconstruction scripts share
 
@@ -165,11 +167,19 @@ each end of the slab held fixed in the prior.  It then copies the slab and its b
 sinogram back.  With `--work-dir`, the script reads the next slab and writes the last slab
 while the GPU computes, in `--io-threads` threads.
 
+The GPU projections of mbirtorch store a sinogram in the kernel order: the axes are (views,
+detector channels, detector rows), with rows of zeros before the first and after the last detector
+row.  A visit copies its bands of the error sinogram and of the weights straight into this order,
+so the solver and its projections copy no sinogram.  The files of the work folder keep the axes
+(views, detector rows, detector channels), because a band is then one block in each view.  A visit
+uses these axes on the GPU too if the slab fits only then, if the projections do not accept the
+kernel order, as on a CPU, or if the rows of zeros would add more than 25% to the rows of the band.
+
 Each visit lowers the cost function of `recon`, and the sweep converges to the result of
 `recon` of the whole scan.  With one slab, the sweep gives the result of `recon` with the same
 seed.  In cone beam, thin slabs need more iterations than `recon`, because a ray crosses the
 slices of several slabs.  Without `--slices-per-section`, the script takes the thickest slabs
-that the memory check accepts.  The stop rule and the defaults of `--max-iterations` and
+that the memory check accepts in the kernel order.  The stop rule and the defaults of `--max-iterations` and
 `--stop-pct` are those of `recon`.
 
 ```bash
@@ -196,7 +206,7 @@ The script writes the output after the last iteration.  The record `<output name
 holds the settings and, for each iteration, the change of the volume, the weighted squared error
 of the error sinogram, the time, the peak memory of the GPU and of the host, and the size and the
 time of the reads and writes of the work files.  It also holds the time of each step of each
-visit.  The scripts have no `--resume`.  A process that is killed while it writes
+visit, and it tells whether the solver used the kernel order.  The scripts have no `--resume`.  A process that is killed while it writes
 a slab can leave a volume and an error sinogram that do not agree, so an interrupted run must
 start again.  The script removes its work files at the end.
 
@@ -237,8 +247,10 @@ killed and then resumed gives the result of a run without a stop.  These checks 
 script on a small scan.  A sweep of one slab must give the result of `recon` with the same seed
 and stop after the same number of iterations.  After a sweep of several slabs, the error
 sinogram in the work folder must equal the sinogram minus the projection of the output.  A sweep
-with `--work-dir` must give the same output as a sweep in host memory.
+with `--work-dir` must give the same output as a sweep in host memory.  With `--devices cuda:0
+--compile`, the script runs on a GPU.  It then uses larger scans, and every visit must use the
+kernel order.
 
 The folder has no test of the code that only `recon_on_disk_parallel.py` holds.
 
-No GPU has run the scripts of this folder.
+The cone-beam sweep has run on a GPU.  The other scripts have run on a CPU only.

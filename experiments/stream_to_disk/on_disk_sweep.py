@@ -17,6 +17,12 @@ Only the rows of its band measure a slab.  Each visit therefore lowers the cost 
 The sweeps converge to the result of ``recon``.  In cone beam, thin slabs need more iterations
 than ``recon``, because a ray crosses the slices of several slabs.
 
+On the GPU, a visit stores its bands of the error sinogram and of the weights in the order of the
+projection kernels, which ``mbirtorch.projectors.KernelOrder`` describes.  This module calls it the
+kernel order.  The solver then uses the bands without a copy, and no projection copies a sinogram.
+The visit stores the bands in the usual order (view, detector row, channel) if the projections do
+not accept the kernel order, or if the slab fits on the GPU only in the usual order.
+
 The start is the start of ``recon``: the direct reconstruction, scaled to fit the sinogram.  The
 sweep computes it one slab at a time.  The sweep stops when the relative change of the volume in
 one iteration is below a threshold, as ``recon`` stops, or after a given number of iterations.
@@ -29,7 +35,7 @@ one visit at one time.
 The record of a run holds, for each iteration, the change of the volume, the weighted squared
 error of the error sinogram, the time, the peak memory of the GPU and of the host, and the time
 that the reads and writes of the work files took.  It also holds the time of each step of each
-visit.
+visit, and it tells whether the solver used the kernel order.
 
 The fixed slices enter through the halo arguments of the qGGMRF prior of the package, which the
 multi-GPU path uses for the boundary slices of a device.  This module replaces
@@ -47,20 +53,23 @@ from concurrent.futures import ThreadPoolExecutor
 
 # on_disk_common sets the allocator option of torch, so this import comes before that of torch.
 from on_disk_common import (
-    FLOAT_BYTES, GB, VolumeSink, band_weights, choose_num_parts, gpu_peaks, model_settings, num_parts_for,
-    open_sinogram, open_weights, peak_host_bytes, print_plan, print_sizes, save_json, set_regularization,
-    start_gpu_peaks, write_recon_attributes)
+    FLOAT_BYTES, GB, GiB, VolumeSink, band_weights, choose_num_parts, gpu_peaks, largest_parts, model_settings,
+    num_parts_for, open_sinogram, open_weights, peak_host_bytes, print_plan, print_sizes, save_json,
+    set_regularization, smallest_fitting_count, start_gpu_peaks, write_recon_attributes)
 
 import numpy as np
 import torch
 
 from mbirtorch import _sharding, vcd_utils
+from mbirtorch._memory_estimate import image_l1_norm
 
 # The disk test on gilbreth scratch moved 0.82 GiB/s with 8 threads and 0.65 GiB/s with 1 thread.
 DEFAULT_IO_THREADS = 8
 # A read or write of a block of slices is divided into pieces of this many bytes, one for each
 # thread of the pool.
 IO_PIECE_BYTES = 64 * 1024 ** 2
+# A copy between host memory and the GPU is divided into pieces of about this many bytes.
+COPY_PIECE_BYTES = 256 * 1024 ** 2
 # The initialization reads this many detector rows of the sinogram at one time.
 INIT_ROW_BLOCK = 16
 # The arrays of the store.  x is the volume, h the Hessian diagonal, e the error sinogram, and w
@@ -151,7 +160,8 @@ class SlabStore:
     the GPU computes the slab before it.  write_slab returns at once, so that the write runs while
     the GPU computes the next slab.  A prefetched read can start before the write of the slab
     before it, so read_slab copies the parts that this write changes from the last written slab.
-    The store records the size and the time of each read and write of a slab in io_log.
+    If a write of a slab fails, a later read_slab or finish raises its error.  The store records
+    the size and the time of each read and write of a slab in io_log.
 
     plan holds one (slice_lo, slice_hi, row_lo, row_hi) tuple for each slab.  A block of the
     volume has the axes (slice, row, col), so that a slab is one block of its file.  A band of the
@@ -168,6 +178,8 @@ class SlabStore:
         self.in_files = work_dir is not None
         self._last = None
         self._pending = {}
+        # The writes of slabs whose result the store has not checked yet.
+        self._writes = collections.deque()
         # One (kind, slab, bytes, seconds) tuple for each read or write of a slab in the work files.
         self.io_log = collections.deque()
         if self.in_files:
@@ -281,6 +293,7 @@ class SlabStore:
         and 'above' its ends (None at an end of the volume), its part 'h' of the Hessian diagonal,
         and its bands 'e' and 'w' of the error sinogram and of the weights ('w' is None without
         weights)."""
+        self._raise_failed_write()
         future = self._pending.pop(k, None)
         data = future.result() if future is not None else self._run(self._read_slab_now, k)
         if self.in_files and self._last is not None:
@@ -293,7 +306,7 @@ class SlabStore:
         """Write the slab x_block (slice, row, col) and its band e_band of the error sinogram."""
         if self.in_files:
             self._last = (k, x_block, e_band)
-            self._queue.submit(self._write_slab_now, k, x_block, e_band)
+            self._writes.append(self._queue.submit(self._write_slab_now, k, x_block, e_band))
         else:
             self._write_slab_now(k, x_block, e_band)
 
@@ -317,7 +330,12 @@ class SlabStore:
         if lo < hi:
             data['e'][:, lo - row_lo:hi - row_lo] = e_last[:, lo - ra:hi - ra]
 
-    def finish(self):
+    def _raise_failed_write(self):
+        """Raise the error of a finished write of a slab that failed."""
+        while self._writes and self._writes[0].done():
+            self._writes.popleft().result()
+
+    def _wait(self):
         """Wait for every read and write, drop the prefetched reads, and force the files to the
         storage."""
         if self.in_files:
@@ -326,12 +344,18 @@ class SlabStore:
             for fd in self.fds.values():
                 os.fsync(fd)
 
+    def finish(self):
+        """Wait for every read and write, drop the prefetched reads, and force the files to the
+        storage.  Raise the error of a write of a slab that failed."""
+        self._wait()
+        self._raise_failed_write()
+
     def close(self, remove=True):
         """Close the files, and remove them unless remove is False."""
         if not self.in_files:
             self.arrays.clear()
             return
-        self.finish()
+        self._wait()
         self._queue.shutdown()
         self._pool.shutdown()
         for name, fd in self.fds.items():
@@ -371,58 +395,98 @@ def _synchronize(device):
         torch.cuda.synchronize(device)
 
 
-def visit(part, data, partitions, partition_index, rng, after_copy=None, counted_rows=0):
+def copy_in_pieces(source, target):
+    """Copy the tensor source to the tensor target of the same shape, one piece of the first axis
+    at a time.
+
+    Use this function for a copy between host memory and a GPU tensor that is not contiguous.
+    Torch makes a temporary array on the GPU for such a copy, and the pieces keep it small."""
+    step = max(1, COPY_PIECE_BYTES // (math.prod(source.shape[1:]) * source.element_size()))
+    for lo in range(0, source.shape[0], step):
+        target[lo:lo + step].copy_(source[lo:lo + step])
+
+
+def volume_to_device(block, device):
+    """Return the slices block (slice, row, col) as a tensor on device with the axes
+    (row, col, slice) of the solver."""
+    num_slices, num_rows, num_cols = block.shape
+    volume = torch.empty((num_rows, num_cols, num_slices), dtype=torch.float32, device=device)
+    copy_in_pieces(torch.from_numpy(block), volume.permute(2, 0, 1))
+    return volume
+
+
+def band_to_device(band, order, device):
+    """Return the band (view, detector row, channel) as a tensor on device with the same axes.  If
+    order is not None, the memory of the tensor is in this kernel order, with its rows of zeros."""
+    if order is None:
+        view = torch.empty(band.shape, dtype=torch.float32, device=device)
+    else:
+        stored = order.empty(band.shape[0], device)
+        for rows in order.rows_of_zeros(stored):
+            rows.zero_()
+        view = order.usual_view(stored)
+    copy_in_pieces(torch.from_numpy(band), view)
+    return view
+
+
+def to_host(tensor):
+    """Return a copy of tensor as a contiguous numpy array."""
+    array = np.empty(tuple(tensor.shape), dtype=np.float32)
+    copy_in_pieces(tensor, torch.from_numpy(array))
+    return array
+
+
+def visit(part, data, partitions, partition_index, rng, order=None, after_copy=None, counted_rows=0):
     """Run one iteration of the solver of recon on one slab, and return a dict with the results.
 
     part is the model of the slab and its band.  data is the dict of SlabStore.read_slab.  The
     function empties data once the slab is on the device, so that its host arrays are released,
     and it then calls after_copy if it is given.  partitions are the pixel partitions of the run,
     and partition_index is the index of the partition of this iteration.  rng draws the order of
-    the subsets.  counted_rows is the number of rows at the start of the band whose weighted
-    squared error the function sums.
+    the subsets.  order is the result of visit_order for the slab.  counted_rows is the number of
+    rows at the start of the band whose weighted squared error the function sums.
 
     The dict holds the new slab 'x' (slice, row, col), its new band 'e' of the error sinogram,
     the L1 norm 'change_l1' of the change of the slab, the L1 norm 'slab_l1' of the new slab,
-    the weighted squared error 'sq_error' of the counted rows, and the time in seconds of the
-    copy to the device, of the solver, and of the copy back."""
+    the weighted squared error 'sq_error' of the counted rows, the flag 'kernel_order' that is
+    True if the solver used the kernel order, and the time in seconds of the copy to the device,
+    of the solver, and of the copy back."""
     device = part.torch_device
 
-    def to_device(array):
-        return None if array is None else torch.from_numpy(array).to(device)
+    def fixed_slice(image):
+        return None if image is None else torch.from_numpy(image).to(device).reshape(-1)
 
     t_start = time.time()
-    # The volume arrays arrive with the axes (slice, row, col), and the solver takes
-    # (row, col, slice).  The transposes run on the device.
-    x = to_device(data['x']).permute(1, 2, 0).contiguous()
-    h = to_device(data['h']).permute(1, 2, 0).contiguous()
-    e = to_device(data['e'])
-    w = to_device(data['w'])
-    below = None if data['below'] is None else to_device(data['below']).reshape(-1)
-    above = None if data['above'] is None else to_device(data['above']).reshape(-1)
+    x, h = volume_to_device(data['x'], device), volume_to_device(data['h'], device)
+    e = band_to_device(data['e'], order, device)
+    w = None if data['w'] is None else band_to_device(data['w'], order, device)
+    below, above = fixed_slice(data['below']), fixed_slice(data['above'])
     _synchronize(device)
     data.clear()
     if after_copy is not None:
         after_copy()
     t_copied = time.time()
     with torch.no_grad(), FixedSlices(below, above):
-        old_l1 = float(x.abs().sum())
-        slab, stats, checkpoint = part._vcd_recon(
-            e, partitions, np.array([partition_index]), 0, weights=w, init_recon=x, init_error_sinogram=e,
-            fm_hessian=h, return_checkpoint=True, rng=rng)
+        old_l1 = float(image_l1_norm(x))
+        sequence = np.array([partition_index])
+        arrays = {'weights': w, 'init_recon': x, 'init_error_sinogram': e, 'fm_hessian': h}
+        # The solver makes the same call to choose its order.
+        kernel_order = part._vcd_kernel_order(partition_sequence=sequence, **arrays) is not None
+        slab, stats, checkpoint = part._vcd_recon(e, partitions, sequence, 0, return_checkpoint=True, rng=rng,
+                                                  **arrays)
         slab = _one_tensor(slab)
         e_band = _one_tensor(checkpoint['error_sinogram'])
-        slab_l1 = float(slab.abs().sum())
+        slab_l1 = float(image_l1_norm(slab))
         sq_error = weighted_sq_error(e_band, w, counted_rows)
         _synchronize(device)
         t_solved = time.time()
         # stats[2] holds the L1 norm of the change divided by the L1 norm of the new slab.  If the
         # new slab is zero, the change is the old slab.
         change_l1 = float(stats[2][0]) * slab_l1 if slab_l1 > 0 else old_l1
-        x_new = slab.permute(2, 0, 1).contiguous().cpu().numpy()
-        e_new = e_band.cpu().numpy()
+        x_new, e_new = to_host(slab.permute(2, 0, 1)), to_host(e_band)
     return {'x': x_new, 'e': e_new, 'change_l1': change_l1, 'slab_l1': slab_l1, 'sq_error': sq_error,
-            'to_device_seconds': t_copied - t_start, 'solve_seconds': t_solved - t_copied,
-            'to_host_seconds': time.time() - t_solved}
+            'kernel_order': kernel_order, 'to_device_seconds': t_copied - t_start,
+            'solve_seconds': t_solved - t_copied, 'to_host_seconds': time.time() - t_solved}
 
 
 def weighted_sq_error(e, w, num_rows):
@@ -475,13 +539,48 @@ def host_peak_bytes():
     return peak_host_bytes()
 
 
-def gpu_estimates(model, parts, weights):
-    """Return the GPU memory in GiB that the memory check of the package expects for each part,
-    including its margin, or None if the model is not on a GPU."""
-    if model.torch_device.type != 'cuda':
+# ── the memory of a visit ────────────────────────────────────────────────────
+def visit_order(part, call_arrays):
+    """Return the KernelOrder in which a visit stores the bands of the slab model part on the GPU.
+    Return None if the visit stores them in the usual order.
+
+    call_arrays are the arguments of the memory check.  Call this function before the sweep places
+    arrays on the GPU, because the memory check uses the free memory of the GPU."""
+    return part._vcd_kernel_order(**call_arrays)
+
+
+def visit_fits(part, call_arrays):
+    """Return True if the memory check of the package accepts a visit of the slab model part.  The
+    check uses the kernel order if the projections of part accept it."""
+    if part.projector_functions.kernel_order() is None:
+        return part._fits_available_devices(workload='recon', **call_arrays)
+    return visit_order(part, call_arrays) is not None
+
+
+def choose_num_slabs(model, plan_of, part_model_of, max_count, part_name, call_arrays):
+    """Return the smallest number of slabs, from 1 to max_count, for which every visit fits on the
+    GPU in the kernel order.  If no number fits in the kernel order, return the smallest number
+    that fits in the usual order.  The arguments are those of choose_num_parts."""
+    def fits(count):
+        return all(visit_fits(part_model_of(*part), call_arrays) for part in largest_parts(plan_of(count)))
+
+    on_gpu = all(device.type == 'cuda' for device in model.sino_placement.devices)
+    num_slabs = smallest_fitting_count(fits, max_count) if on_gpu else None
+    if num_slabs is None:
+        num_slabs = choose_num_parts(model, plan_of, part_model_of, max_count, part_name, workload='recon',
+                                     **call_arrays)
+    return num_slabs
+
+
+def gpu_estimates(parts, orders, call_arrays):
+    """Return the GPU memory in GiB that the memory check of the package expects for each slab
+    model of parts, including its margin.  Return None if the models are not on a GPU.  orders
+    holds the result of visit_order for each part."""
+    if parts[0].torch_device.type != 'cuda':
         return None
-    from mbirtorch.resources import _gpu_memory_gib
-    return [round(_gpu_memory_gib(part, 1, 'recon', weights=weights is not None), 2) for part in parts]
+    peaks = [max(part._estimate_memory(kernel_order=order, **call_arrays).per_device_peaks())
+             for part, order in zip(parts, orders)]
+    return [round(peak * (1.0 + part.memory_check_margin) / GiB, 2) for part, peak in zip(parts, peaks)]
 
 
 # ── the start of the sweep ───────────────────────────────────────────────────
@@ -593,12 +692,12 @@ def recon_sweep_on_disk(model, sino_file, output_file, plan_of, part_model_of, p
     weight type of gen_weights, or the name of a file of weights with the shape of the sinogram.
     max_iterations and stop_threshold_change_pct are the arguments of recon.
     slices_per_section sets the largest number of slices of a slab.  If it is None, the function
-    takes the smallest number of slabs that the memory check of the package accepts, which gives
-    the thickest slabs.  With work_dir, the volume, the error sinogram, the weights, and the Hessian
-    diagonal are files in that folder, and io_threads threads read and write them.  The function
-    removes the files at the end, unless keep_work_files is True.  Without work_dir, the arrays
-    are in host memory.  dataset names the dataset of an HDF5 sinogram.  seed sets the generator of
-    the pixel partitions and of the order of their subsets."""
+    takes the number of slabs from choose_num_slabs, which gives the thickest slabs that fit.  With
+    work_dir, the volume, the error sinogram, the weights, and the Hessian diagonal are files in
+    that folder, and io_threads threads read and write them.  The function removes the files at the
+    end, unless keep_work_files is True.  Without work_dir, the arrays are in host memory.  dataset
+    names the dataset of an HDF5 sinogram.  seed sets the generator of the pixel partitions and of
+    the order of their subsets."""
     t_start = time.time()
     prepare_model(model)
     source = open_sinogram(sino_file, dataset, model)
@@ -613,8 +712,7 @@ def recon_sweep_on_disk(model, sino_file, output_file, plan_of, part_model_of, p
     call_arrays = {'weights': 'supplied'} if weights is not None else {}
     num_parts = num_parts_for(slices_per_section, num_slices)
     if num_parts is None:
-        num_parts = choose_num_parts(model, plan_of, part_model_of, num_slices, part_name, workload='recon',
-                                     **call_arrays)
+        num_parts = choose_num_slabs(model, plan_of, part_model_of, num_slices, part_name, call_arrays)
     plan = plan_of(num_parts)
     if any(row_hi <= row_lo for _lo, _hi, row_lo, row_hi in plan):
         raise SystemExit(f'a {part_name} of {num_parts} is measured by no detector row; use fewer {part_name}s')
@@ -626,6 +724,9 @@ def recon_sweep_on_disk(model, sino_file, output_file, plan_of, part_model_of, p
         # The model of a slab prints only its warnings, and it writes no log file.
         part_model.setup_logger(logfile_path=None, print_logs=True)
         parts.append(part_model)
+    orders = [visit_order(part_model, call_arrays) for part_model in parts]
+    print(f'{sum(order is not None for order in orders)} of {num_parts} {part_name}(s) use the kernel order',
+          flush=True)
 
     row_counts = counted_rows(plan)
     num_counted = None if row_counts is None else source.shape[0] * sum(row_counts) * source.shape[2]
@@ -636,7 +737,9 @@ def recon_sweep_on_disk(model, sino_file, output_file, plan_of, part_model_of, p
               'stop_threshold_change_pct': stop_threshold_change_pct, 'seed': seed, 'work_dir': work_dir,
               'io_threads': io_threads, 'device': str(device),
               'device_name': torch.cuda.get_device_name(device) if device.type == 'cuda' else None,
-              'gpu_estimate_GiB': gpu_estimates(model, parts, weights), 'model_params': model_settings(model)}
+              'gpu_estimate_GiB': gpu_estimates(parts, orders, call_arrays), 'margin': model.memory_check_margin,
+              'stored_rows': [None if order is None else order.stored_rows for order in orders],
+              'model_params': model_settings(model)}
     record = {'config': config, 'iterations': [], 'finished': False}
     save_json(record_path, record)
 
@@ -682,8 +785,8 @@ def recon_sweep_on_disk(model, sino_file, output_file, plan_of, part_model_of, p
                 if k + 1 < num_parts or iteration + 1 < max_iterations:
                     after_copy = functools.partial(store.prefetch, (k + 1) % num_parts)
                 start_gpu_peaks()
-                result = visit(parts[k], data, partitions, sequence[iteration], rng, after_copy=after_copy,
-                               counted_rows=0 if row_counts is None else row_counts[k])
+                result = visit(parts[k], data, partitions, sequence[iteration], rng, order=orders[k],
+                               after_copy=after_copy, counted_rows=0 if row_counts is None else row_counts[k])
                 allocated, reserved = gpu_peaks()
                 del data
                 store.write_slab(k, result['x'], result['e'])
@@ -694,6 +797,7 @@ def recon_sweep_on_disk(model, sino_file, output_file, plan_of, part_model_of, p
                                'read_wait_seconds': round(t_read - t_visit, 2),
                                **{name: round(result[name], 2)
                                   for name in ('to_device_seconds', 'solve_seconds', 'to_host_seconds')},
+                               'kernel_order': result['kernel_order'],
                                'gpu_allocated_GiB': max(allocated, default=None),
                                'gpu_reserved_GiB': max(reserved, default=None)})
                 del result
