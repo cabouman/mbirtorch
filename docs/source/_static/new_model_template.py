@@ -152,8 +152,11 @@ class TemplateModel(TomographyModel):
         """The eager keyword arguments for the bodies.  Every parameter read
         happens here, per call, so a set_params change is always picked up."""
         # TODO: read the parameters the bodies need.
-        delta_det_channel, det_channel_offset, delta_voxel = self.get_params(
-            ['delta_det_channel', 'det_channel_offset', 'delta_voxel'])
+        # Convert each length and offset to a float, because the driver converts only floats to
+        # tensors.
+        delta_det_channel, det_channel_offset, delta_voxel = [
+            1.0 * value for value in self.get_params(
+                ['delta_det_channel', 'det_channel_offset', 'delta_voxel'])]
         recon_shape = self.get_params('recon_shape')
         num_channels = self.get_params('sinogram_shape')[2]
         det_channel_radius, det_row_radius, vox_slice_radius = self._get_psf_radii()

@@ -8,3 +8,4 @@ from . import pymbir
 from . import zeiss_tct
 from . import zeiss
 from . import volumax
+from . import metrotom

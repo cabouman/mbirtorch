@@ -45,7 +45,7 @@ if [[ "$PUBLISH" == "--publish" ]]; then
     --generate-notes
   echo "Release v$VERSION created.  main, prerelease, and the v$VERSION tag are"
   echo "all on the same commit.  GitHub Actions is publishing to PyPI; check with:"
-  echo "  dev_scripts/check_published_wheel.sh --version $VERSION"
+  echo "  https://pypi.org/project/mbirtorch/$VERSION/"
   exit 0
 fi
 
@@ -63,7 +63,7 @@ if [[ "$STAGE" == "rc" ]]; then
   gh release create "v$VERSION" --target prerelease --prerelease \
     --title "MBIRTorch v$VERSION" --generate-notes
   echo "Pre-release v$VERSION created; TestPyPI upload is running.  Check with:"
-  echo "  dev_scripts/check_published_wheel.sh --testpypi --version $VERSION"
+  echo "  https://test.pypi.org/project/mbirtorch/$VERSION/"
 else
   # main changes only through a pull request, merged on GitHub.
   if gh pr list --base main --head prerelease --state open --json number -q '.[0].number' | grep -q .; then

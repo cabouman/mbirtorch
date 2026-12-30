@@ -22,7 +22,7 @@ A scanner loader is a function for one specific instrument.  It reads that instr
 computes the sinogram, and returns it with a model of the right geometry and its parameters set.
 Each is a ``get_sino_and_model`` function in a module named for the instrument.  The instruments
 with loaders are North Star Imaging (NSI) scanners, Zeiss Versa and Ultra scanners, Zeiss
-translation CT, Zeiss VoluMax, and the ORNL HDF5 format.
+translation CT, Zeiss VoluMax, Zeiss Metrotom, and the ORNL HDF5 format.
 
 .. code-block:: python
 
@@ -60,6 +60,18 @@ Zeiss VoluMax
 ^^^^^^^^^^^^^
 
 .. currentmodule:: mbirtorch.preprocess.volumax
+
+.. autofunction:: get_sino_and_model
+
+Zeiss Metrotom
+^^^^^^^^^^^^^^
+
+The loader reads a scan folder as the scanner saves it.  The folder holds the scanner log
+``0_reco_dll.log`` and the file ``UncorrectedSingle.uint16``, which holds the dark frames, the open
+beam frames, and the views.  The Metrotom shifts the object sideways by a small amount at each view,
+and the loader removes this shift from the sinogram.
+
+.. currentmodule:: mbirtorch.preprocess.metrotom
 
 .. autofunction:: get_sino_and_model
 

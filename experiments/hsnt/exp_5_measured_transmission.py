@@ -70,7 +70,8 @@ def main():
     print(f'Loaded transmission {noisy_data.shape}, wavelengths {wavelengths.min():.2f} to {wavelengths.max():.2f} A')
 
     # Denoise using wrong (attenuation) and right (transmission) mode
-    denoised_data = {dataset_type: hyper_denoise(noisy_data, dataset_type=dataset_type, num_materials=num_materials,
+    denoised_data = {dataset_type: hyper_denoise(noisy_data, dataset_input_type=dataset_type,
+                                                 dataset_output_type=dataset_type, num_materials=num_materials,
                                                  max_steps=max_steps)
                      for dataset_type in ('attenuation', 'transmission')}
 

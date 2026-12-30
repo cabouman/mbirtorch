@@ -80,16 +80,18 @@ after ``num_materials`` are keyword only, and MBIRJAX's NMF keywords (``safety_f
    * - MBIRJAX
      - MBIRTorch
    * - ``hsnt.dehydrate(data, num_materials=3, safety_factor=2)``
-     - ``hsnt.dehydrate(data, num_materials=3)``
+     - ``hsnt.dehydrate(data, 'attenuation', num_materials=3)``
    * - ``hsnt.hyper_denoise(data, num_materials=3, safety_factor=2)``
-     - ``hsnt.hyper_denoise(data, num_materials=3)``
+     - ``hsnt.hyper_denoise(data, 'attenuation', num_materials=3)``
    * - ``hsnt.generate_hyper_data(material_basis, detector_rows, detector_columns, dosage_rate, material_thickness)``
        (MBIRJAX 0.6.11 to 0.6.15)
      - ``hsnt.generate_hyper_data(material_basis, num_angles, detector_rows, detector_columns, dosage_rate,
        material_density)``
 
-Without ``num_materials`` the rank is estimated.  ``mode`` and ``chunk_pixels`` bound the
-memory, as ``batch_size`` did, and ``verbose=2`` prints the rank search rather than plotting it.
+The second argument, ``dataset_input_type``, states whether the data are 'attenuation' or 'transmission'.  It has
+no default.  ``rehydrate`` and ``hyper_denoise`` return attenuation unless ``dataset_output_type='transmission'``.
+Without ``num_materials`` the rank is estimated.  ``mode`` bounds the memory, as ``batch_size`` did,
+and ``verbose=2`` prints the rank search rather than plotting it.
 ``spectra``, formerly ``subspace_basis``, keeps its meaning, with the given spectra always held fixed (MBIRJAX refitted
 them for data of up to 2**27 entries); leave out ``num_materials`` then, since the rank is the
 basis's number of rows.  ``generate_hyper_data`` returns the Poisson counts and the open beam

@@ -96,7 +96,7 @@ def main():
         fail('the nightly harness no longer states vcd_iterations.')
     vcd_iterations = int(match.group(1))
     tables = sorted(item['name'] for item in json.loads(fetch(TABLES_URL))
-                    if re.fullmatch(r'regression_gpu_\d{8}T\d{6}Z_[0-9a-f]+_table\.yaml', item['name']))
+                    if re.fullmatch(r'regression_gpu_\d{8}T\d{6}Z_[0-9a-f]+(_g\d+)?_table\.yaml', item['name']))
     if not tables:
         fail('no nightly run table was found.')
     run = yaml.safe_load(fetch(f'{RAW}/results/gpu/{BRANCH}/{tables[-1]}'))['run']

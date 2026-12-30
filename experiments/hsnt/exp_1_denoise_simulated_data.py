@@ -64,7 +64,8 @@ def main():
 
     # Perform hyperspectral denoising (dehydrate + rehydrate)
     denoised_transmission = hsnt.hyper_denoise(noisy_transmission,
-                                               dataset_type='transmission',
+                                               dataset_input_type='transmission',
+                                               dataset_output_type='transmission',
                                                num_materials=num_materials,
                                                verbose=verbose)
 

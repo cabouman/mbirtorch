@@ -31,3 +31,19 @@ def test_projector_gradients(device):
     torch.sum(mbirtorch.back_project_differentiable(model, y) * x.detach()).backward()
     error = _max_rel_err(y.grad, mbirtorch.forward_project_differentiable(model, x.detach()))
     assert error < 1e-5, error
+
+
+def test_second_derivatives_without_compilation():
+    """With compile_mode='off', the Hessian of |A x|^2 / 2 times v equals A' A v."""
+    torch.manual_seed(0)
+    angles = np.linspace(0, np.pi, SINO_SHAPE[0], endpoint=False)
+    model = mbirtorch.ParallelBeamModel(SINO_SHAPE, angles, compile_mode='off')
+    model.configure_devices(devices=['cpu'])
+    x, v = torch.rand((2,) + tuple(model.get_params('recon_shape')))
+
+    def loss(recon):
+        return torch.sum(mbirtorch.forward_project_differentiable(model, recon) ** 2) / 2
+
+    _, product = torch.autograd.functional.hvp(loss, x, v)
+    projection = mbirtorch.forward_project_differentiable(model, v)
+    assert _max_rel_err(product, mbirtorch.back_project_differentiable(model, projection)) < 1e-5
