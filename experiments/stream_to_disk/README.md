@@ -253,4 +253,4 @@ kernel order.
 
 The folder has no test of the code that only `recon_on_disk_parallel.py` holds.
 
-The cone-beam sweep has run on a GPU.  The other scripts have run on a CPU only.
+Both sweep scripts have run on a GPU.  The other scripts have run on a CPU only.
