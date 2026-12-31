@@ -7,17 +7,15 @@ For a torch function, ``view_batch_size`` sets the number of views in a batch.  
 kernel states its own memory cost per view in its ``_view_batch_cost`` attribute.
 """
 
-import functools
 import logging
 import math
 import os
-import tempfile
 import threading
-import warnings
 
 import torch
 
 from . import _sharding
+from ._cache_folder import prepare_cache_folder
 from ._utils import padded_kernel_width
 
 _F32 = torch.float32
@@ -82,32 +80,6 @@ def _shape_key(args, kwargs):
     return tuple(parts)
 
 
-@functools.cache  # The function checks the folder and warns only once per process.
-def _warn_if_cache_folder_has_no_locks():
-    """This function warns if torch cannot lock files in its cache folder.  Torch cannot compile
-    without file locks.  On some clusters, the home directory does not support them."""
-    try:
-        import fcntl
-    except ImportError:
-        return  # Windows does not have this module.
-    folder = os.environ.get('TORCHINDUCTOR_CACHE_DIR')
-    try:
-        with tempfile.TemporaryFile(dir=folder) as file:
-            fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError as error:
-        warnings.warn(
-            f'torch cannot compile, because it cannot lock files in its cache folder {folder} '
-            f'({error}).  mbirtorch runs torch functions without compilation, which is slower.\n'
-            'To correct this, choose a folder that supports file locks, for example a folder on '
-            'scratch.  There are two ways to set it, and you may use either one.\n'
-            'In bash, before you start Python:\n'
-            '    export TORCHINDUCTOR_CACHE_DIR=/path/to/folder\n'
-            'In Python, before you import mbirtorch:\n'
-            '    import os\n'
-            '    os.environ["TORCHINDUCTOR_CACHE_DIR"] = "/path/to/folder"', RuntimeWarning,
-            stacklevel=2)
-
-
 def maybe_compile(fn, enabled, instance_key=None):
     """This function returns a compiled form of ``fn`` when ``enabled`` is True.  Otherwise, it
     returns ``fn`` itself.
@@ -116,8 +88,7 @@ def maybe_compile(fn, enabled, instance_key=None):
     of each device passes its device index as ``instance_key``.  If ``fn`` has the attribute
     ``_mbirtorch_no_compile``, the function returns ``fn`` unchanged.  If the first call raises
     an error and an eager call then succeeds, the function records the error in
-    ``_COMPILE_ERRORS`` and runs ``fn`` in eager mode from then on.  It warns if the cause is a
-    cache folder that does not support file locks.
+    ``_COMPILE_ERRORS`` and runs ``fn`` in eager mode from then on.
     """
     if not enabled or getattr(fn, '_mbirtorch_no_compile', False):
         return fn
@@ -125,6 +96,7 @@ def maybe_compile(fn, enabled, instance_key=None):
     if cache_key in _COMPILE_CACHE:
         return _COMPILE_CACHE[cache_key]
     _raise_recompile_budget()
+    prepare_cache_folder()
     compiled = torch.compile(fn)
     state = {"impl": compiled}
     seen_keys = set()
@@ -146,7 +118,6 @@ def maybe_compile(fn, enabled, instance_key=None):
                 _COMPILE_ERRORS[f"{fn.__module__}.{fn.__name__}"] = \
                     f"{type(e).__name__}: {e}"[:400]
                 state["impl"] = fn
-                _warn_if_cache_folder_has_no_locks()
             seen_keys.add(key)
             return out
 

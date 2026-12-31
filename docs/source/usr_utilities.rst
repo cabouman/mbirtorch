@@ -118,8 +118,7 @@ process reuses prior compilations instead of recompiling.  These are stored in
 `~/.mbirtorch/torch_cache`.  The cache exists to make cold starts fast -- with it, a
 fresh process reuses prior compilations instead of recompiling (roughly 14 s
 down to 2 s for a first small reconstruction).  It grows with the number of
-distinct compiled shapes and typically stays in the tens of megabytes; it is
-never cleaned automatically.  To remove it:
+distinct compiled shapes.  To remove it:
 
 .. code-block:: python
 
@@ -127,16 +126,32 @@ never cleaned automatically.  To remove it:
     mbirtorch.clear_cache()   # deletes ~/.mbirtorch entirely (recreated empty)
 
 
-The location can be redirected by setting the `TORCHINDUCTOR_CACHE_DIR`
-environment variable before the first compile (e.g. to node-local or scratch
-storage on a cluster, where home quotas are tight); `clear_cache()` does not
-touch a redirected location.
+MBIRTorch limits the size of this cache.  At most once a day, when a program ends, MBIRTorch
+deletes old compiled code by these rules:
 
-Torch can compile only if this folder supports file locks.  On some clusters, the home
-directory does not support them.  MBIRTorch then runs more slowly, because it does not compile
-its torch functions, and it prints a warning.  To correct this, choose a folder that supports
-file locks, for example a folder on scratch.  There are two ways to set it, and you may use
-either one.
+* It keeps code that was used in the last 48 hours, because a running program may need it.
+* It deletes code that was not used in the last 30 days.
+* If the folder is still larger than 1 GB, it deletes the code that was unused for the longest
+  time.
+
+These rules also apply to a folder that you choose, but MBIRTorch does not delete other files
+there.  They also apply to the kernels that Triton compiles, which are stored in
+`~/.mbirtorch/triton_cache`.  A deleted function is compiled again when a program needs it.
+
+Torch can compile only in a folder that supports file locks.  On some clusters, the home directory
+does not support them.  MBIRTorch uses the first of these folders in which file locks work:
+
+1. The folder in the environment variable `TORCHINDUCTOR_CACHE_DIR`, if you set it
+2. `~/.mbirtorch/torch_cache`
+3. `$SCRATCH/.mbirtorch/torch_cache`, if the environment variable `SCRATCH` is defined
+4. A folder in the temporary directory of the computer, which is usually `/tmp`
+
+If MBIRTorch cannot use the first folder, it prints a line that names the folder that it uses
+instead.  If file locks work in none of these folders, MBIRTorch prints a warning and runs torch
+functions without compilation, which is slower.
+
+There are two ways to choose the folder yourself, and you may use either one.  `clear_cache()` does
+not delete a folder outside `~/.mbirtorch`.
 
 In bash, before you start Python:
 
@@ -153,7 +168,7 @@ In Python, before you import mbirtorch:
 
 Everything else the package caches is in-memory only and is freed with the
 objects that hold it (e.g. the per-model pixel-index cache); nothing besides
-`~/.mbirtorch` is written to disk.
+`~/.mbirtorch` and the folders above is written to disk.
 
 
 .. autofunction:: mbirtorch.utilities.clear_cache
