@@ -68,7 +68,7 @@ run in the same way.  The two sweep scripts share `on_disk_sweep.py`, which hold
 They use the reader, the writer, and the choice of the number of parts of `on_disk_common.py`,
 but not its progress file, and they cannot resume a run.
 
-The sinogram is a `.npy` file, which is memory mapped, or an HDF5 file.  Its axes are (views,
+The sinogram is a `.npy` file or an HDF5 file.  Its axes are (views,
 detector rows, detector channels) in float32.  The script reads only the detector rows that
 it needs for one part.
 

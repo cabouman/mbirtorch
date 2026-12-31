@@ -17,6 +17,7 @@ import os
 import resource
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 # torch's caching allocator holds memory it is not using.  This setting lets it return
 # that memory and was measured to halve the reserve at no time cost.  That measurement is of the
@@ -33,6 +34,9 @@ from mbirtorch.utilities import _recon_attributes  # noqa: E402
 GB = 1e9
 GiB = 1024 ** 3
 FLOAT_BYTES = 4
+# The number of threads that read and write a file.  A disk test on gilbreth scratch moved
+# 0.82 GiB/s with 8 threads and 0.65 GiB/s with 1 thread.
+DEFAULT_IO_THREADS = 8
 VOLUME_NDIM = 3
 # Bands are written to disk in slabs of this many slices.  A slab of a 4096 x 4096 volume
 # is 4.3 GB.
@@ -133,13 +137,38 @@ def print_sizes(sinogram_shape, recon_shape):
 
 
 # ── the sinogram on disk ─────────────────────────────────────────────────────
-class SinogramSource:
-    """Reads bands of detector rows from a sinogram file without loading the file."""
+def read_exact(fd, view, offset):
+    """Fill the memoryview view with the bytes at offset of the file fd."""
+    done = 0
+    while done < len(view):
+        count = os.preadv(fd, [view[done:]], offset + done)
+        if count == 0:
+            raise EOFError(f'the file ends before offset {offset + done}')
+        done += count
 
-    def __init__(self, path, dataset=None):
+
+def band_pieces(shape, lo, hi, buffer, start=0):
+    """Return one (file offset, memoryview) pair for each view of the detector rows [lo, hi).
+
+    shape is the shape (views, rows, channels) of a float32 sinogram in a file, and start is the
+    file offset of its first value.  buffer is the contiguous array that holds the rows."""
+    num_views, num_rows, num_channels = shape
+    flat = memoryview(buffer).cast('B')
+    band_bytes = (hi - lo) * num_channels * FLOAT_BYTES
+    return [(start + (view * num_rows + lo) * num_channels * FLOAT_BYTES,
+             flat[view * band_bytes:(view + 1) * band_bytes]) for view in range(num_views)]
+
+
+class SinogramSource:
+    """Reads bands of detector rows from a sinogram file without loading the file.
+
+    io_threads threads read a band of a float32 .npy file.  They are much faster than a memory map
+    on a parallel file system, where each page fault waits for a small read."""
+
+    def __init__(self, path, dataset=None, io_threads=DEFAULT_IO_THREADS):
         self.path = path
         ext = os.path.splitext(path)[1].lower()
-        self._file = None
+        self._file = self._fd = None
         if ext == '.npy':
             self.array = np.load(path, mmap_mode='r')
         elif ext in ('.h5', '.hdf5'):
@@ -156,10 +185,18 @@ class SinogramSource:
         if self.array.ndim != 3:
             raise ValueError(f'the sinogram must be 3D (views, rows, channels); got {self.array.shape}')
         self.shape = tuple(int(s) for s in self.array.shape)
+        if ext == '.npy' and self.array.dtype == np.float32 and self.array.flags.c_contiguous:
+            self._fd = os.open(path, os.O_RDONLY)
+            self._pool = ThreadPoolExecutor(max_workers=io_threads)
 
     def read_rows(self, lo, hi):
         """The rows [lo, hi) as a contiguous float32 array (views, hi - lo, channels)."""
-        return np.ascontiguousarray(self.array[:, lo:hi, :], dtype=np.float32)
+        if self._fd is None:
+            return np.ascontiguousarray(self.array[:, lo:hi, :], dtype=np.float32)
+        band = np.empty((self.shape[0], hi - lo, self.shape[2]), dtype=np.float32)
+        pieces = band_pieces(self.shape, lo, hi, band, start=self.array.offset)
+        list(self._pool.map(lambda piece: read_exact(self._fd, piece[1], piece[0]), pieces))
+        return band
 
     def view_subsample(self, max_views=20):
         """About ``max_views`` equally spaced views, as a host array, for the
@@ -170,12 +207,15 @@ class SinogramSource:
     def close(self):
         if self._file is not None:
             self._file.close()
+        if self._fd is not None:
+            self._pool.shutdown()
+            os.close(self._fd)
 
 
-def open_sinogram(path, dataset, model):
+def open_sinogram(path, dataset, model, io_threads=DEFAULT_IO_THREADS):
     """Return the SinogramSource of the file at path.  The function stops if the shape of the
     sinogram differs from the sinogram shape of model."""
-    source = SinogramSource(path, dataset)
+    source = SinogramSource(path, dataset, io_threads)
     expected = tuple(int(s) for s in model.get_params('sinogram_shape'))
     if source.shape != expected:
         source.close()
@@ -184,11 +224,11 @@ def open_sinogram(path, dataset, model):
 
 
 # ── the weights and the regularization of the MBIR scripts ───────────────────
-def open_weights(weights, model):
+def open_weights(weights, model, io_threads=DEFAULT_IO_THREADS):
     """Return the SinogramSource of the weights if weights names a file, and None otherwise."""
     if weights is None or os.path.splitext(weights)[1].lower() not in WEIGHT_FILE_TYPES:
         return None
-    return open_sinogram(weights, None, model)
+    return open_sinogram(weights, None, model, io_threads)
 
 
 def band_weights(weights, weights_source, sino_band, row_lo, row_hi):

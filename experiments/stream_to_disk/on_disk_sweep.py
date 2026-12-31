@@ -53,9 +53,10 @@ from concurrent.futures import ThreadPoolExecutor
 
 # on_disk_common sets the allocator option of torch, so this import comes before that of torch.
 from on_disk_common import (
-    FLOAT_BYTES, GB, GiB, VolumeSink, band_weights, choose_num_parts, gpu_peaks, largest_parts, model_settings,
-    num_parts_for, open_sinogram, open_weights, peak_host_bytes, print_plan, print_sizes, save_json,
-    set_regularization, smallest_fitting_count, start_gpu_peaks, write_recon_attributes)
+    DEFAULT_IO_THREADS, FLOAT_BYTES, GB, GiB, VolumeSink, band_pieces, band_weights, choose_num_parts, gpu_peaks,
+    largest_parts, model_settings, num_parts_for, open_sinogram, open_weights, peak_host_bytes, print_plan,
+    print_sizes, read_exact, save_json, set_regularization, smallest_fitting_count, start_gpu_peaks,
+    write_recon_attributes)
 
 import numpy as np
 import torch
@@ -63,15 +64,13 @@ import torch
 from mbirtorch import _sharding, vcd_utils
 from mbirtorch._memory_estimate import image_l1_norm
 
-# The disk test on gilbreth scratch moved 0.82 GiB/s with 8 threads and 0.65 GiB/s with 1 thread.
-DEFAULT_IO_THREADS = 8
 # A read or write of a block of slices is divided into pieces of this many bytes, one for each
 # thread of the pool.
 IO_PIECE_BYTES = 64 * 1024 ** 2
 # A copy between host memory and the GPU is divided into pieces of about this many bytes.
 COPY_PIECE_BYTES = 256 * 1024 ** 2
 # The initialization reads this many detector rows of the sinogram at one time.
-INIT_ROW_BLOCK = 16
+INIT_ROW_BLOCK = 64
 # The arrays of the store.  x is the volume, h the Hessian diagonal, e the error sinogram, and w
 # the weights.
 VOLUME_NAMES = ('x', 'h')
@@ -130,16 +129,6 @@ def sweep_keywords(args):
 
 
 # ── the four arrays of the sweep ─────────────────────────────────────────────
-def _read_exact(fd, view, offset):
-    """Read len(view) bytes at offset of the file fd into the memoryview view."""
-    done = 0
-    while done < len(view):
-        count = os.preadv(fd, [view[done:]], offset + done)
-        if count == 0:
-            raise EOFError(f'the work file ends before offset {offset + done}')
-        done += count
-
-
 def _write_exact(fd, view, offset):
     """Write the bytes of the memoryview view at offset of the file fd."""
     done = 0
@@ -205,16 +194,13 @@ class SlabStore:
     def _pieces(self, name, lo, hi, buffer):
         """Return the (file offset, memoryview) pairs of slices or rows [lo, hi) of the array name
         and of the contiguous buffer that holds them."""
+        if name in SINOGRAM_NAMES:
+            return band_pieces(self.shapes[name], lo, hi, buffer)
         flat = memoryview(buffer).cast('B')
-        if name in VOLUME_NAMES:
-            slice_bytes = math.prod(self.shapes[name][1:]) * FLOAT_BYTES
-            total = (hi - lo) * slice_bytes
-            return [(lo * slice_bytes + a, flat[a:min(a + IO_PIECE_BYTES, total)])
-                    for a in range(0, total, IO_PIECE_BYTES)]
-        num_views, num_rows, num_channels = self.shapes[name]
-        band_bytes = (hi - lo) * num_channels * FLOAT_BYTES
-        return [((view * num_rows + lo) * num_channels * FLOAT_BYTES, flat[view * band_bytes:(view + 1) * band_bytes])
-                for view in range(num_views)]
+        slice_bytes = math.prod(self.shapes[name][1:]) * FLOAT_BYTES
+        total = (hi - lo) * slice_bytes
+        return [(lo * slice_bytes + a, flat[a:min(a + IO_PIECE_BYTES, total)])
+                for a in range(0, total, IO_PIECE_BYTES)]
 
     def _block_shape(self, name, lo, hi):
         shape = self.shapes[name]
@@ -226,7 +212,7 @@ class SlabStore:
             return np.array(array[lo:hi] if name in VOLUME_NAMES else array[:, lo:hi], dtype=np.float32)
         buffer = np.empty(self._block_shape(name, lo, hi), dtype=np.float32)
         fd = self.fds[name]
-        list(self._pool.map(lambda piece: _read_exact(fd, piece[1], piece[0]), self._pieces(name, lo, hi, buffer)))
+        list(self._pool.map(lambda piece: read_exact(fd, piece[1], piece[0]), self._pieces(name, lo, hi, buffer)))
         return buffer
 
     def _write_now(self, name, lo, block):
@@ -628,6 +614,7 @@ def initialize(store, plan, parts, source, weights, weights_source, row_counts):
         store.write('h', slice_lo, np.transpose(hessian, (2, 0, 1)))
         del sino_band, weights_band, slab, projection, hessian
     seconds['slabs'] = time.time() - t_start
+    print(f'direct reconstruction, projection, and Hessian diagonal: {seconds["slabs"]:.0f} s', flush=True)
 
     # alpha = <w f, y> / <w f, f>, where f is the projection of the direct reconstruction.
     t_start = time.time()
@@ -641,6 +628,7 @@ def initialize(store, plan, parts, source, weights, weights_source, row_counts):
         denominator += float(np.sum(wf * f))
     alpha = numerator / denominator if denominator > 0 else 1.0
     seconds['alpha'] = time.time() - t_start
+    print(f'scale factor {alpha:.4f}: {seconds["alpha"]:.0f} s', flush=True)
 
     # The error sinogram y - alpha f, and the scaled volume.
     t_start = time.time()
@@ -700,8 +688,8 @@ def recon_sweep_on_disk(model, sino_file, output_file, plan_of, part_model_of, p
     the order of their subsets."""
     t_start = time.time()
     prepare_model(model)
-    source = open_sinogram(sino_file, dataset, model)
-    weights_source = open_weights(weights, model)
+    source = open_sinogram(sino_file, dataset, model, io_threads)
+    weights_source = open_weights(weights, model, io_threads)
     recon_shape = tuple(int(s) for s in model.get_params('recon_shape'))
     num_slices = recon_shape[2]
     regularization = set_regularization(model, source, weights, weights_source)
