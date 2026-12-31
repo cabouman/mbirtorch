@@ -3,7 +3,7 @@ whether each kernel gives the same values as the torch code that it replaces.
 
 Every check returns (usable, reason) and never raises an error.  The first check compiles
 and runs a trivial kernel once per process.  Each kernel check, such as
-:func:`cone_back_kernel_usable`, compares one kernel with its torch code on a tiny problem.
+:func:`cone_back_kernel_usable`, compares one kernel with its torch code on a small problem.
 The kernel check runs on the device that will run the kernel.  When a check fails, the
 caller uses the torch code.  The ``_view_batch_bodies`` method of each geometry chooses
 which code runs.
@@ -26,6 +26,10 @@ ENABLE_PFWD_ENV_VAR = 'MBIRTORCH_ENABLE_TRITON_PFWD'
 # The relative tolerance of the kernel checks.  It detects a kernel that was compiled
 # incorrectly.  It allows a difference of a few units in the last place.
 SELF_CHECK_REL_TOL = 1e-4
+
+# The test problems of the kernel checks have this number of views, detector rows, and detector
+# channels.  The problems are large enough to run the largest programs of each kernel.
+SELF_CHECK_SHAPE = (4, 400, 56)
 
 # The result of the first check is cached, because it cannot change within a process.
 _PROBE_RESULT = None
@@ -104,7 +108,7 @@ def cone_back_kernel_usable(model):
     back projection may replace the torch version on ``model.torch_device``.
 
     The function first requires :func:`triton_available` to pass.  It then compares the two
-    versions on a tiny problem with coeff_power 1 and 2.  The largest relative difference
+    versions on a small problem with coeff_power 1 and 2.  The largest relative difference
     must be at most :data:`SELF_CHECK_REL_TOL`.  The function caches the result for each
     device.  With several devices, the check runs on device 0.
     """
@@ -198,10 +202,10 @@ def _cone_self_check_problem(device_key):
     from .cone_beam import ConeBeamModel
     from .vcd_utils import gen_full_indices
 
-    cell = (4, 10, 10)
+    cell = SELF_CHECK_SHAPE
     angles = np.linspace(0, 2 * np.pi, cell[0], endpoint=False)
-    model = ConeBeamModel(cell, angles, source_detector_dist=4 * cell[2],
-                          source_iso_dist=2 * cell[2], 
+    model = ConeBeamModel(cell, angles, source_detector_dist=4 * cell[1],
+                          source_iso_dist=2 * cell[1], 
                           compile_mode='off')
     model.configure_devices(devices=[device_key])
     device = model.torch_device
@@ -224,7 +228,7 @@ def _parallel_self_check_problem(device_key):
     from .parallel_beam import ParallelBeamModel
     from .vcd_utils import gen_full_indices
 
-    cell = (4, 10, 10)
+    cell = SELF_CHECK_SHAPE
     angles = np.linspace(0, np.pi, cell[0], endpoint=False)
     model = ParallelBeamModel(cell, angles, 
                               compile_mode='off')
@@ -249,7 +253,7 @@ def _multiaxis_self_check_problem(device_key):
     from .multiaxis_parallel import MultiAxisParallelModel
     from .vcd_utils import gen_full_indices
 
-    cell = (4, 10, 10)
+    cell = SELF_CHECK_SHAPE
     azimuth = np.linspace(0, np.pi, cell[0], endpoint=False)
     elevation = np.linspace(-0.4, 0.4, cell[0])
     model = MultiAxisParallelModel(cell,
