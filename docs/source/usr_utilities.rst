@@ -132,6 +132,25 @@ environment variable before the first compile (e.g. to node-local or scratch
 storage on a cluster, where home quotas are tight); `clear_cache()` does not
 touch a redirected location.
 
+Torch can compile only if this folder supports file locks.  On some clusters, the home
+directory does not support them.  MBIRTorch then runs more slowly, because it does not compile
+its torch functions, and it prints a warning.  To correct this, choose a folder that supports
+file locks, for example a folder on scratch.  There are two ways to set it, and you may use
+either one.
+
+In bash, before you start Python:
+
+.. code-block:: bash
+
+    export TORCHINDUCTOR_CACHE_DIR=/path/to/folder
+
+In Python, before you import mbirtorch:
+
+.. code-block:: python
+
+    import os
+    os.environ["TORCHINDUCTOR_CACHE_DIR"] = "/path/to/folder"
+
 Everything else the package caches is in-memory only and is freed with the
 objects that hold it (e.g. the per-model pixel-index cache); nothing besides
 `~/.mbirtorch` is written to disk.
