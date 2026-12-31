@@ -634,11 +634,6 @@ class QGGMRFDenoiser(TomographyModel):
         partition_sequence = self.get_params('partition_sequence')
         verbose = self.get_params('verbose')
 
-        fm_constant = 1.0 / (self.get_params('sigma_y') ** 2.0)
-        qggmrf_nbr_wts, sigma_x, p, q, T = self.get_params(
-            ['qggmrf_nbr_wts', 'sigma_x', 'p', 'q', 'T'])
-        b = _qggmrf.get_b_from_nbr_wts(qggmrf_nbr_wts)
-        qggmrf_params = (b, sigma_x, p, q, T)
         max_alpha = self.get_params('max_alpha')
         positivity = bool(self.get_params('positivity_flag'))
         max_iters = max_iterations
@@ -650,7 +645,7 @@ class QGGMRFDenoiser(TomographyModel):
         self.logger.info('Starting VCD iterations')
         if isinstance(image_t, _sharding.Shards):
             flat_image, nmae_update, alpha_values, num_iters = self._denoise_sharded(
-                image_t, init_t, partition, fm_constant, qggmrf_params, max_alpha,
+                image_t, init_t, partition, max_alpha,
                 positivity, tuple(image_shape), max_iters, stop_thresh, first_iteration, verbose)
             denoised = _sharding.Shards(
                 [t.reshape(s.shape) for t, s in zip(flat_image.tensors, image_t.tensors)],
@@ -660,6 +655,7 @@ class QGGMRFDenoiser(TomographyModel):
             flat_error_image = (image_t.reshape((-1, image_shape[2]))
                                 - flat_image).contiguous()
             subset_denoiser = maybe_compile(vcd_subset_denoiser, self.compile_enabled)
+            fm_constant, qggmrf_params = self._loss_constants(flat_image.device)
             pair_lists = _subset_pair_lists(partition, image_shape, flat_image.device)
             nmae_update = np.zeros(max_iters)
             alpha_values = np.zeros(max_iters)
@@ -702,8 +698,8 @@ class QGGMRFDenoiser(TomographyModel):
         denoiser_dict = self.get_recon_dict(recon_params, notes=notes)
         return (denoised if output_sharded else self._gather_recon(denoised)), denoiser_dict
 
-    def _denoise_sharded(self, image_sh, init_sh, partition, fm_constant,
-                         qggmrf_params, max_alpha, positivity, image_shape, max_iters,
+    def _denoise_sharded(self, image_sh, init_sh, partition,
+                         max_alpha, positivity, image_shape, max_iters,
                          stop_thresh, first_iteration, verbose):
         """This method runs the denoising iterations on several devices, with the image
         divided by slices.  The method returns (flat_image, nmae history, alpha history,
@@ -737,6 +733,9 @@ class QGGMRFDenoiser(TomographyModel):
         idx_per_dev = [[torch.as_tensor(partition[k], dtype=torch.int64).to(d)
                         for d in devices] for k in range(partition.shape[0])]
         pairs_per_dev = [_subset_pair_lists(partition, image_shape, d) for d in devices]
+        # Only the function in grad_hess is compiled, so only this function gets the tensors.
+        params_per_dev = [self._loss_constants(d)[1] for d in devices]
+        fm_constant, qggmrf_params = self._loss_constants()
         halos = {'left': [None] * n, 'right': [None] * n}
 
         nmae_update = np.zeros(max_iters)
@@ -760,7 +759,7 @@ class QGGMRFDenoiser(TomographyModel):
                         def terms_worker(j, dev):
                             grad, hess, slice_b_tilde_2 = grad_hess[j](
                                 flat_image.tensors[j], image_shape, idx[j],
-                                qggmrf_params, left_halo=halos['left'][j],
+                                params_per_dev[j], left_halo=halos['left'][j],
                                 right_halo=halos['right'][j])
                             cur_error = flat_error.tensors[j][idx[j]]
                             forward_grad = -fm_constant * cur_error
@@ -1049,10 +1048,7 @@ class QGGMRFDenoiser(TomographyModel):
         device = self.torch_device
         verbose = self.get_params('verbose')
 
-        fm_constant = 1.0 / (self.get_params('sigma_y') ** 2.0)
-        qggmrf_nbr_wts, sigma_x, p, q, T = self.get_params(
-            ['qggmrf_nbr_wts', 'sigma_x', 'p', 'q', 'T'])
-        qggmrf_params = (_qggmrf.get_b_from_nbr_wts(qggmrf_nbr_wts), sigma_x, p, q, T)
+        fm_constant, qggmrf_params = self._loss_constants(device)
         max_alpha = self.get_params('max_alpha')
         positivity = bool(self.get_params('positivity_flag'))
         stop_thresh = stop_threshold_change_pct / 100.0

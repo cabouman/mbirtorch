@@ -46,6 +46,13 @@ The two projection functions must be module-level functions, not methods.  The d
 each one with ``torch.compile`` once per device and caches the compiled instances.  If
 compilation fails, the function runs uncompiled, and the failure is recorded.
 
+The driver passes each float of ``_view_batch_args`` to a compiled function as a tensor with one
+element.  A new parameter value then does not make torch compile the function again.  Use torch
+operations on these values, because functions such as ``math.sqrt`` need Python numbers.  Convert
+each length and offset to a float in ``_view_batch_args``, because the driver does not convert
+integers.  If a function needs Python numbers, or if the tensors raise its peak memory, set its
+attribute ``_mbirtorch_float_geometry`` to True.  The function then gets the floats.
+
 The driver divides the views into batches and calls a projection function once per batch.  The
 model parameter ``view_batch_size`` sets the batch, and the driver reduces it when the memory
 budget requires.
@@ -83,10 +90,27 @@ Optional GPU kernels
 
 The projection functions above run on any device.  On CUDA, a geometry can also provide
 hand-written kernels in `Triton <https://triton-lang.org>`__, which compiles GPU kernels from
-Python at import time.  A kernel wrapper has the same signature as the projection function it
+Python at import time.  A kernel wrapper accepts all arguments of the projection function it
 replaces, so the driver runs both kinds without change.  Parallel beam, cone beam, and multi-axis
 parallel beam each have a forward and a back kernel, in ``triton_parallel.py``,
 ``triton_cone.py``, and ``triton_multiaxis.py``.  Translation has none.
+
+The kernels store a sinogram in the order that the class ``KernelOrder`` in ``projectors.py``
+describes.  In this order, neighboring detector rows are adjacent in memory.  A reconstruction can
+also store its sinograms in the order of the kernels, and its projections then copy no sinogram.  A
+geometry supports this if it meets three conditions:
+
+- Both kernels have the attribute ``_kernel_order``.  This is a function of the number of detector
+  rows, the number of channels, and ``det_row_radius``, and it returns the ``KernelOrder``.
+- Both kernels accept the argument ``kernel_order``.  If it is given, the back kernel reads a
+  sinogram in this order, and the forward kernel adds its result to the sinogram
+  ``accumulate_into`` in this order.
+- The back kernel applies ``slice_start`` and ``band_slices`` if ``kernel_order`` is given, also in
+  a geometry with ``rows_track_slices`` True.
+
+A forward kernel with the attribute ``_can_replace`` accepts the argument ``replace``.  If it is
+True, the kernel replaces the values in ``accumulate_into``.  The driver then does not need to set
+a new sinogram to zero.
 
 A kernel is used only after two checks pass, both in ``kernel_availability.py``.  Once per
 process, a small Triton kernel is compiled and run to confirm that Triton works on the machine.

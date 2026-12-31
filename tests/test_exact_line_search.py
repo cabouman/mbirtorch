@@ -73,9 +73,9 @@ def test_exact_term_matches_the_direct_sum(geometry, monkeypatch):
     sino_weights = []
     create = model.create_vcd_subset_updater
 
-    def recording_create(fm_hessian, weights, prox_input=None):
+    def recording_create(fm_hessian, weights, **kwargs):
         sino_weights[:] = [weights]
-        updater = create(fm_hessian, weights, prox_input=prox_input)
+        updater = create(fm_hessian, weights, **kwargs)
 
         def recording_updater(flat_recon, error_sinogram, pixel_indices, subset_index=0):
             updates.append(dict(recon=torch.cat(flat_recon.tensors, dim=1).double(),
