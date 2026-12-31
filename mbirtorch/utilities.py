@@ -569,6 +569,10 @@ def build_model(required_params, optional_params=None, regularization=None):
     # The given reconstruction geometry must be applied after auto_set_recon_geometry,
     # because auto_set_recon_geometry would overwrite it.
     supplied = {name: optional_params.pop(name) for name in _RECON_GEOMETRY_NAMES if name in optional_params}
+    # In a translation model, auto_set_recon_geometry replaces a voxel_row_aspect of 1.0.  A given
+    # recon_shape belongs to the given aspect ratio, so the model keeps both.
+    if 'recon_shape' in supplied and 'voxel_row_aspect' in optional_params:
+        supplied['voxel_row_aspect'] = optional_params['voxel_row_aspect']
     # set_params raises an error for a misspelled optional parameter.
     if optional_params:
         model.set_params(**optional_params)
@@ -1176,7 +1180,9 @@ def copy_ct_model(ct_model, new_angles=None, new_helical_z_shifts=None, new_num_
         slices = at_parent_pitch(automatic_shape[2])
     recon_shape = tuple(in_plane) + (slices,)
     has_offset = 'recon_slice_offset' in parent_geometry
-    geometry = dict(delta_voxel=parent_pitch, recon_shape=recon_shape)
+    # In a translation model, auto_set_recon_geometry replaced a voxel_row_aspect of 1.0.
+    geometry = dict(delta_voxel=parent_pitch, recon_shape=recon_shape,
+                    voxel_row_aspect=ct_model.get_params('voxel_row_aspect'))
     if has_offset and not redo_slices:
         geometry['recon_slice_offset'] = parent_geometry['recon_slice_offset']
     new_model.set_params(no_warning=True, **geometry)

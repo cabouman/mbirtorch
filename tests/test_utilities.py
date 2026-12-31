@@ -74,3 +74,16 @@ def test_copy_keeps_compile_mode_and_view_batch_size():
     copy = mbirtorch.copy_ct_model(parent, new_num_det_rows=4, no_warning=True)
     assert copy.compile_mode == 'off' and copy.compile_enabled is False
     assert copy.view_batch_size == 3
+
+
+def test_copy_of_a_translation_model_keeps_a_row_aspect_of_one():
+    """In a translation model, auto_set_recon_geometry replaces a voxel_row_aspect of 1.0.  A copy
+    and a model built from the parameters must keep the value that the user set."""
+    vectors = mbirtorch.gen_translation_vectors(3, 3, 20.0, 20.0)
+    parent = mbirtorch.TranslationModel((9, 16, 24), vectors, source_detector_dist=4000.0,
+                                        source_iso_dist=2000.0, compile_mode='off')
+    parent.set_params(no_warning=True, verbose=0, voxel_row_aspect=1.0, recon_shape=(6, 20, 20))
+    same_shape = [mbirtorch.copy_ct_model(parent), mbirtorch.build_model(*parent.get_all_params())]
+    fewer_rows = mbirtorch.copy_ct_model(parent, new_num_det_rows=8, no_warning=True)
+    assert [_shape(model) for model in same_shape] == [(6, 20, 20)] * 2
+    assert [model.get_params('voxel_row_aspect') for model in same_shape + [fewer_rows]] == [1.0] * 3
