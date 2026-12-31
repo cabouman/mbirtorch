@@ -1249,6 +1249,13 @@ def _model_view_batch_bytes(model, n_devices):
         peak_bytes = getattr(body, '_view_peak_bytes', None)
         if peak_bytes is not None:
             bytes_per_view = peak_bytes(num_pixels, band_cols, args)
+        # A kernel can also state the bytes of temporary arrays.  Only the estimate for one GPU adds
+        # them.  The estimate for several GPUs is large enough without them, and a larger one could
+        # refuse a reconstruction that fits.
+        temporary_bytes = getattr(body, '_temporary_bytes', None)
+        if n_devices == 1 and temporary_bytes is not None:
+            bytes_per_view += math.ceil(
+                temporary_bytes(num_pixels, band_cols, view_batch) / view_batch)
         return view_batch, bytes_per_view
     return view_batch_bytes
 

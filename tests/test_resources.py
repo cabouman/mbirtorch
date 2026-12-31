@@ -3,7 +3,7 @@ import numpy as np
 import pytest
 
 import mbirtorch
-from mbirtorch import projectors
+from mbirtorch import _memory_estimate, projectors
 
 
 @pytest.fixture(autouse=True)
@@ -50,3 +50,15 @@ def test_single_device_forward_estimate_counts_every_pixel():
     batched = max(model._estimate_memory(devices=one, workload='forward',
                                          weights=None).per_device_peaks())
     assert batched == full
+
+
+@pytest.mark.parametrize('shape, measured_mib', [((512, 448, 384), 1184), ((513, 449, 385), 1400)])
+def test_parallel_forward_estimate_covers_the_measured_peak(shape, measured_mib):
+    """The peaks were measured on one H100.  The second case also needs a padded copy of the voxel
+    values, because its number of slices is not a multiple of 16."""
+    angles = np.linspace(0, np.pi, shape[0], endpoint=False)
+    model = mbirtorch.ParallelBeamModel(shape, angles)
+    estimate = mbirtorch.estimate_resources(model, num_gpus=1).forward.gpu_memory_gib * 1024
+    ratio = estimate / (1 + model.memory_check_margin) / measured_mib
+    low, high = _memory_estimate.CALIBRATION_BAND
+    assert low <= ratio <= high

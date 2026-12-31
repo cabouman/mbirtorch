@@ -53,6 +53,9 @@ PARALLEL_SORTED_BLOCK_P = {16: 16, 32: 16, 64: 16, 128: 8, 256: 1}
 # This many consecutive programs compute the same channels in different views, so the L2 cache can
 # serve many of their reads.
 PARALLEL_SORTED_VIEW_GROUP = 8
+# The sort in _pixels_by_channel needs at most this many bytes for each pixel and view, in addition
+# to the bytes that _parallel_forward_view_peak_bytes counts.
+PARALLEL_SORT_TEMPORARY_BYTES = 20
 
 
 def sorted_forward_enabled():
@@ -633,9 +636,9 @@ def _parallel_forward_view_peak_bytes(num_pixels, num_value_cols, args):
     :func:`_parallel_forward_view_batch_cost` instead.
 
     For the kernel that sorts the pixels, the function counts 28 bytes per pixel in each view.  This
-    number is too small, because it leaves out the temporary memory of the sort in
-    :func:`_pixels_by_channel`.  The kernel that loops over the channel taps peaks at 20 bytes per
-    pixel inside ``_parallel_hfan_math``.  Each view also uses its output sinogram view.
+    number leaves out the arrays that :func:`_parallel_forward_temporary_bytes` counts.  The kernel
+    that loops over the channel taps peaks at 20 bytes per pixel inside ``_parallel_hfan_math``.
+    Each view also uses its output sinogram view.
     """
     pixel_bytes = 28 if sorted_forward_enabled() else 20
     # With zero pixels, the cost function returns the bytes of the sinogram view alone.
@@ -645,3 +648,19 @@ def _parallel_forward_view_peak_bytes(num_pixels, num_value_cols, args):
 
 _parallel_forward_view_batch_triton._view_peak_bytes = \
     _parallel_forward_view_peak_bytes
+
+
+def _parallel_forward_temporary_bytes(num_pixels, num_value_cols, num_views):
+    """This function returns the bytes of the temporary arrays that
+    :func:`_parallel_forward_view_peak_bytes` leaves out.  The memory estimate for one GPU adds them.
+
+    The arrays are the temporary memory of the sort and the padded copy of the voxel values.  The
+    kernel makes this copy if the number of columns is not a multiple of 16.
+    """
+    sort_bytes = PARALLEL_SORT_TEMPORARY_BYTES * num_views if sorted_forward_enabled() else 0
+    padded_cols = padded_kernel_width(num_value_cols)
+    copy_bytes = 0 if padded_cols == num_value_cols else 4 * padded_cols
+    return (sort_bytes + copy_bytes) * int(num_pixels)
+
+
+_parallel_forward_view_batch_triton._temporary_bytes = _parallel_forward_temporary_bytes
