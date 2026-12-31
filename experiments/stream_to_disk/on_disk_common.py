@@ -162,8 +162,8 @@ def band_pieces(shape, lo, hi, buffer, start=0):
 class SinogramSource:
     """Reads bands of detector rows from a sinogram file without loading the file.
 
-    io_threads threads read a band of a float32 .npy file.  They are much faster than a memory map
-    on a parallel file system, where each page fault waits for a small read."""
+    io_threads threads read a float32 .npy file.  They are much faster than a memory map on a
+    parallel file system, where each page fault waits for a small read."""
 
     def __init__(self, path, dataset=None, io_threads=DEFAULT_IO_THREADS):
         self.path = path
@@ -194,15 +194,25 @@ class SinogramSource:
         if self._fd is None:
             return np.ascontiguousarray(self.array[:, lo:hi, :], dtype=np.float32)
         band = np.empty((self.shape[0], hi - lo, self.shape[2]), dtype=np.float32)
-        pieces = band_pieces(self.shape, lo, hi, band, start=self.array.offset)
-        list(self._pool.map(lambda piece: read_exact(self._fd, piece[1], piece[0]), pieces))
+        self._read_pieces(band_pieces(self.shape, lo, hi, band, start=self.array.offset))
         return band
+
+    def _read_pieces(self, pieces):
+        """Fill the memoryview of each (file offset, memoryview) pair with the bytes at its offset."""
+        list(self._pool.map(lambda piece: read_exact(self._fd, piece[1], piece[0]), pieces))
 
     def view_subsample(self, max_views=20):
         """About ``max_views`` equally spaced views, as a host array, for the
         regularization statistics.  The stride is the one subsample_views uses."""
         step = max(1, self.shape[0] // max_views)
-        return np.ascontiguousarray(self.array[::step], dtype=np.float32)
+        if self._fd is None:
+            return np.ascontiguousarray(self.array[::step], dtype=np.float32)
+        views = range(0, self.shape[0], step)
+        sample = np.empty((len(views),) + self.shape[1:], dtype=np.float32)
+        view_bytes = math.prod(self.shape[1:]) * FLOAT_BYTES
+        self._read_pieces([(self.array.offset + view * view_bytes, memoryview(block).cast('B'))
+                           for view, block in zip(views, sample)])
+        return sample
 
     def close(self):
         if self._file is not None:
