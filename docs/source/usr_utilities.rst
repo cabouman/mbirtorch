@@ -126,13 +126,12 @@ distinct compiled shapes.  To remove it:
     mbirtorch.clear_cache()   # deletes ~/.mbirtorch entirely (recreated empty)
 
 
-MBIRTorch limits the size of this cache.  At most once a day, when a program ends, MBIRTorch
-deletes old compiled code by these rules:
+MBIRTorch limits the size of this cache to 1 GB.  At most once a day, when a program ends,
+MBIRTorch checks the size of the folder.  If the folder is larger than 1 GB, MBIRTorch deletes
+compiled code by these rules:
 
-* It keeps code that was used in the last 48 hours, because a running program may need it.
-* It deletes code that was not used in the last 30 days.
-* If the folder is still larger than 1 GB, it deletes the code that was unused for the longest
-  time.
+* It deletes the code that was written first, until the folder holds at most 1 GB.
+* It keeps code that was written in the last 48 hours, because a running program may need it.
 
 These rules also apply to a folder that you choose, but MBIRTorch does not delete other files
 there.  They also apply to the kernels that Triton compiles, which are stored in

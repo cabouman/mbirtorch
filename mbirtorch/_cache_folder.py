@@ -1,5 +1,5 @@
-"""This module chooses the folder in which torch stores compiled code, and it deletes old compiled
-code.  :func:`prepare_cache_folder` does both."""
+"""This module chooses the folder in which torch stores compiled code, and it limits the size of the
+folders for the compiled code of torch and Triton.  :func:`prepare_cache_folder` does both."""
 
 import atexit
 import contextlib
@@ -21,11 +21,9 @@ except ImportError:  # Windows does not have this module.
 _HOUR = 3600
 # The code is checked at most once in this many seconds.
 CLEANING_INTERVAL = 24 * _HOUR
-# Code that was used in the last MIN_AGE seconds is kept, because a running program may need it.
+# Code that was written in the last MIN_AGE seconds is kept, because a running program may need it.
 MIN_AGE = 48 * _HOUR
-# Code that was not used in the last MAX_AGE seconds is deleted.
-MAX_AGE = 30 * 24 * _HOUR
-# If a folder holds more bytes than this, the code that was unused for the longest time is deleted.
+# If a folder holds more bytes than this, the code that was written first is deleted.
 MAX_FOLDER_BYTES = 2 ** 30
 # The modification time of this file is the time of the last cleaning.
 CLEANING_MARKER = '.mbirtorch_last_cleaning'
@@ -33,6 +31,8 @@ CLEANING_MARKER = '.mbirtorch_last_cleaning'
 # The names of compiled code contain a long hash.
 _TORCH_HASH = re.compile('[a-z2-7]{51}')
 _TRITON_HASH = re.compile('[A-Z2-7]{52}')
+# On a GPU, torch also stores the result of each tuning in a file with this name.
+_TORCH_TUNING_FILE = re.compile(r'[0-9a-f]{64}\.best_config')
 # Torch stores compiled code in subfolders with these names.
 _TORCH_SUBFOLDER = re.compile('[a-z2-7]{2}|fxgraph|aotautograd|locks')
 
@@ -42,10 +42,9 @@ def prepare_cache_folder():
     """This function prepares the folder for compiled code.  Call it before torch compiles.
 
     The function sets ``TORCHINDUCTOR_CACHE_DIR`` to a folder that supports file locks.  When the
-    program ends, old compiled code is deleted.
+    program ends, the oldest compiled code is deleted if a folder is too large.
     """
     _choose_torch_folder()
-    # The code that this program uses is recent when the program ends, so it is not deleted.
     atexit.register(clean_cache_folders)
 
 
@@ -102,8 +101,8 @@ def _check_locks(folder, must_own=False):
 
 
 def clean_cache_folders():
-    """This function deletes old compiled code of torch and Triton.  It does nothing in a folder
-    that was cleaned less than ``CLEANING_INTERVAL`` seconds ago."""
+    """This function limits the size of the folders for the compiled code of torch and Triton.  It
+    does nothing in a folder that was cleaned less than ``CLEANING_INTERVAL`` seconds ago."""
     now = time.time()
     for name in ('TORCHINDUCTOR_CACHE_DIR', 'TRITON_CACHE_DIR'):
         folder = os.environ.get(name)
@@ -118,23 +117,25 @@ def clean_cache_folders():
 
 
 def _clean_folder(folder, now):
-    """This function applies ``MIN_AGE``, ``MAX_AGE``, and ``MAX_FOLDER_BYTES`` to one folder."""
+    """This function applies ``MAX_FOLDER_BYTES`` and ``MIN_AGE`` to one folder.  If the folder is
+    too large, the function deletes the code that was written first.
+
+    The function uses the time at which the code was written.  It does not use the time at which the
+    code was last read, because some computers do not record that time.
+    """
     total_bytes, candidates = 0, []
     for path in _compiled_code(folder):
         with contextlib.suppress(OSError):  # Another program may have deleted the code.
-            num_bytes, last_use = _size_and_last_use(path)
-            if now - last_use > MAX_AGE:
-                _delete(path)
-                continue
+            num_bytes, write_time = _size_and_write_time(path)
             total_bytes += num_bytes
-            if now - last_use > MIN_AGE:
-                candidates.append((last_use, num_bytes, path))
+            if now - write_time > MIN_AGE:
+                candidates.append((write_time, num_bytes, path))
     for _, num_bytes, path in sorted(candidates):
         if total_bytes <= MAX_FOLDER_BYTES:
             break
         # Another program may delete the same code now, so its bytes count as deleted in any case.
         with contextlib.suppress(OSError):
-            _delete(path)
+            _delete(path, folder)
         total_bytes -= num_bytes
 
 
@@ -150,21 +151,25 @@ def _compiled_code(folder):
             yield path  # A kernel folder of Triton.
         elif _TORCH_SUBFOLDER.fullmatch(name):
             for parent, _, files in os.walk(path):
+                # On macOS, the compiler also writes files without a hash in the name.  They are in
+                # a folder whose name contains the hash.
+                in_hash_folder = _TORCH_HASH.search(os.path.relpath(parent, path)) is not None
                 for file in files:
-                    if _TORCH_HASH.search(file):
+                    if (in_hash_folder or _TORCH_HASH.search(file)
+                            or _TORCH_TUNING_FILE.fullmatch(file)):
                         yield os.path.join(parent, file)
 
 
-def _size_and_last_use(path):
-    """This function returns the bytes in a file or kernel folder and the time of its last use.  The
-    time of the last change counts too, because some computers do not record when a file is read."""
+def _size_and_write_time(path):
+    """This function returns the bytes in a file or kernel folder and the time at which it was
+    written.  For a kernel folder, this is the time at which its last file was written."""
     files = [os.path.join(parent, name) for parent, _, names in os.walk(path) for name in names]
     stats = [os.stat(file) for file in files or [path]]
-    return sum(s.st_size for s in stats), max(max(s.st_atime, s.st_mtime) for s in stats)
+    return sum(s.st_size for s in stats), max(s.st_mtime for s in stats)
 
 
-def _delete(path):
-    """This function deletes one item of compiled code."""
+def _delete(path, folder):
+    """This function deletes one item of compiled code in the cache folder ``folder``."""
     if os.path.isdir(path):
         # Triton must not find a folder with only some of its files, so the folder is renamed first.
         renamed = path + '.deleted'
@@ -172,7 +177,10 @@ def _delete(path):
         shutil.rmtree(renamed, ignore_errors=True)
     else:
         os.remove(path)
+        # A folder whose name contains the hash belongs to this code alone, and so do the folders
+        # inside it.  Each of them is deleted when it is empty.
         parent = os.path.dirname(path)
-        if _TORCH_HASH.search(os.path.basename(parent)):  # The folder belongs to this code alone.
-            with contextlib.suppress(OSError):  # The folder may still hold other files.
+        with contextlib.suppress(OSError):  # The folder may still hold other files.
+            while _TORCH_HASH.search(os.path.relpath(parent, folder)):
                 os.rmdir(parent)
+                parent = os.path.dirname(parent)
