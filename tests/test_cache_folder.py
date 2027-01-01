@@ -35,14 +35,18 @@ def folders(monkeypatch, tmp_path):
             tmp_path / f'tmp/mbirtorch_torch_cache_{os.getuid()}']
 
 
+@pytest.mark.parametrize('variable, name', [('TORCHINDUCTOR_CACHE_DIR', 'torch_cache'),
+                                            ('TRITON_CACHE_DIR', 'triton_cache')])
 @pytest.mark.parametrize('num_unusable', [0, 1, 2, 3])
-def test_first_usable_folder_is_chosen(folders, num_unusable, capsys):
+def test_first_usable_folder_is_chosen(folders, num_unusable, variable, name, capsys):
+    folders = [pathlib.Path(os.environ[variable]),
+               *(path.with_name(path.name.replace('torch_cache', name)) for path in folders[1:])]
     for folder in folders[:num_unusable]:
         folder.parent.mkdir(exist_ok=True)
         folder.write_text('A file at this path prevents the use of the folder.')
-    _cache_folder._choose_torch_folder()
+    assert _cache_folder._choose_folder(variable, name) is None
     chosen = str(folders[num_unusable])
-    assert os.environ['TORCHINDUCTOR_CACHE_DIR'] == chosen
+    assert os.environ[variable] == chosen
     message = capsys.readouterr().err
     if num_unusable == 0:
         assert message == ''
@@ -64,15 +68,17 @@ def test_no_file_locks_gives_one_warning_and_no_compilation(folders, monkeypatch
     monkeypatch.setattr(projectors, '_COMPILE_CACHE', {})
     monkeypatch.setattr(projectors, '_COMPILE_ERRORS', {})
     monkeypatch.setattr(_cache_folder.atexit, 'register', lambda fn: None)
-    _cache_folder.prepare_cache_folder.cache_clear()
+    _cache_folder.prepare_cache_folders.cache_clear()
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter('always')
         for fn in (lambda x: x + 1, lambda x: 2 * x):
             x = torch.ones(3)
             assert torch.equal(projectors.maybe_compile(fn, enabled=True)(x), fn(x))
-    _cache_folder.prepare_cache_folder.cache_clear()
+    _cache_folder.prepare_cache_folders.cache_clear()
     assert len(caught) == 1
     assert all(str(folder) in str(caught[0].message) for folder in folders)
+    # Triton works without file locks, so its folder does not change.
+    assert os.environ['TRITON_CACHE_DIR'] == str(folders[0].with_name('triton'))
 
 
 def make_file(path, age, num_bytes=1000):

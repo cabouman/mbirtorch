@@ -1,5 +1,5 @@
-"""This module chooses the folder in which torch stores compiled code, and it limits the size of the
-folders for the compiled code of torch and Triton.  :func:`prepare_cache_folder` does both."""
+"""This module chooses the folders in which torch and Triton store compiled code, and it limits the
+size of these folders.  :func:`prepare_cache_folders` does both."""
 
 import atexit
 import contextlib
@@ -38,27 +38,50 @@ _TORCH_SUBFOLDER = re.compile('[a-z2-7]{2}|fxgraph|aotautograd|locks')
 
 
 @functools.cache  # The function acts only once per process.
-def prepare_cache_folder():
-    """This function prepares the folder for compiled code.  Call it before torch compiles.
+def prepare_cache_folders():
+    """This function prepares the folders for compiled code.  Call it before torch or Triton
+    compiles.
 
-    The function sets ``TORCHINDUCTOR_CACHE_DIR`` to a folder that supports file locks.  When the
-    program ends, the oldest compiled code is deleted if a folder is too large.
+    The function sets ``TORCHINDUCTOR_CACHE_DIR`` and ``TRITON_CACHE_DIR`` to folders that support
+    file locks.  When the program ends, the oldest compiled code is deleted if a folder is too
+    large.
     """
-    _choose_torch_folder()
+    problem = _choose_folder('TORCHINDUCTOR_CACHE_DIR', 'torch_cache')
+    if problem:
+        warnings.warn(
+            f'torch cannot compile, because it {problem}.  mbirtorch runs torch functions without '
+            'compilation, which is slower.\n'
+            'To correct this, choose a folder that supports file locks.  There are two ways to set '
+            'it, and you may use either one.\n'
+            'In bash, before you start Python:\n'
+            '    export TORCHINDUCTOR_CACHE_DIR=/path/to/folder\n'
+            'In Python, before you import mbirtorch:\n'
+            '    import os\n'
+            '    os.environ["TORCHINDUCTOR_CACHE_DIR"] = "/path/to/folder"', RuntimeWarning,
+            stacklevel=2)
+    # Triton does not need file locks.  If they work in no folder, Triton keeps its present folder.
+    _choose_folder('TRITON_CACHE_DIR', 'triton_cache')
     atexit.register(clean_cache_folders)
 
 
-def _choose_torch_folder():
-    """This function sets ``TORCHINDUCTOR_CACHE_DIR`` to the first folder in which file locks work.
-    Torch can compile only in such a folder."""
-    current = os.environ.get('TORCHINDUCTOR_CACHE_DIR')
+def _choose_folder(variable, name):
+    """This function sets an environment variable to the first folder in which file locks work.
+
+    Args:
+        variable (str): The environment variable.  Its present folder is tried first.
+        name (str): The name of the folder in the home and scratch directories.
+
+    Returns:
+        str or None: If file locks work in none of the folders, a description of the problem.
+    """
+    current = os.environ.get(variable)
     folders = [current] if current else []
-    folders.append(os.path.expanduser('~/.mbirtorch/torch_cache'))
+    folders.append(os.path.expanduser(f'~/.mbirtorch/{name}'))
     if os.environ.get('SCRATCH'):
-        folders.append(os.path.join(os.environ['SCRATCH'], '.mbirtorch', 'torch_cache'))
+        folders.append(os.path.join(os.environ['SCRATCH'], '.mbirtorch', name))
     # All users share the temporary folder, so the name contains the user.
     user = os.getuid() if hasattr(os, 'getuid') else ''
-    shared = os.path.join(tempfile.gettempdir(), f'mbirtorch_torch_cache_{user}')
+    shared = os.path.join(tempfile.gettempdir(), f'mbirtorch_{name}_{user}')
     folders.append(shared)
 
     first_error = None
@@ -69,23 +92,12 @@ def _choose_torch_folder():
             first_error = first_error or error
             continue
         if folder != current:
-            os.environ['TORCHINDUCTOR_CACHE_DIR'] = folder
+            os.environ[variable] = folder
         if first_error is not None:
             print(f'mbirtorch cannot create and lock files in {folders[0]} ({first_error}), so it '
                   f'stores compiled code in {folder}.', file=sys.stderr)
-        return
-    warnings.warn(
-        'torch cannot compile, because it cannot create and lock files in '
-        f'{", ".join(dict.fromkeys(folders))} ({first_error}).  mbirtorch runs torch functions '
-        'without compilation, which is slower.\n'
-        'To correct this, choose a folder that supports file locks.  There are two ways to set it, '
-        'and you may use either one.\n'
-        'In bash, before you start Python:\n'
-        '    export TORCHINDUCTOR_CACHE_DIR=/path/to/folder\n'
-        'In Python, before you import mbirtorch:\n'
-        '    import os\n'
-        '    os.environ["TORCHINDUCTOR_CACHE_DIR"] = "/path/to/folder"', RuntimeWarning,
-        stacklevel=2)
+        return None
+    return f'cannot create and lock files in {", ".join(dict.fromkeys(folders))} ({first_error})'
 
 
 def _check_locks(folder, must_own=False):

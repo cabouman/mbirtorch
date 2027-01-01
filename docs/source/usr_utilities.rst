@@ -134,8 +134,7 @@ compiled code by these rules:
 * It keeps code that was written in the last 48 hours, because a running program may need it.
 
 These rules also apply to a folder that you choose, but MBIRTorch does not delete other files
-there.  They also apply to the kernels that Triton compiles, which are stored in
-`~/.mbirtorch/triton_cache`.  A deleted function is compiled again when a program needs it.
+there.  A deleted function is compiled again when a program needs it.
 
 Torch can compile only in a folder that supports file locks.  On some clusters, the home directory
 does not support them.  MBIRTorch uses the first of these folders in which file locks work:
@@ -149,7 +148,11 @@ If MBIRTorch cannot use the first folder, it prints a line that names the folder
 instead.  If file locks work in none of these folders, MBIRTorch prints a warning and runs torch
 functions without compilation, which is slower.
 
-There are two ways to choose the folder yourself, and you may use either one.  `clear_cache()` does
+On a GPU, MBIRTorch also uses kernels that Triton compiles.  They are stored in a second folder,
+`~/.mbirtorch/triton_cache`.  MBIRTorch chooses this folder and limits its size in the same way.
+The environment variable for this folder is `TRITON_CACHE_DIR`.
+
+There are two ways to choose a folder yourself, and you may use either one.  `clear_cache()` does
 not delete a folder outside `~/.mbirtorch`.
 
 In bash, before you start Python:
