@@ -308,6 +308,15 @@ class Shards:
         return out.numpy()
 
 
+def on_each_tensor(function, array):
+    """This function applies ``function`` to a tensor, or to every tensor of a
+    :class:`Shards`.  The result has the form of the input, a tensor or a Shards.
+    """
+    if isinstance(array, Shards):
+        return Shards([function(tensor) for tensor in array.tensors], array.placement)
+    return function(array)
+
+
 def reject_shards(function_name, **arrays):
     """This function raises an error if any argument is a :class:`Shards`
     container.

@@ -343,15 +343,20 @@ def qggmrf_edge_term(delta, pixel_indices, recon_shape, qggmrf_params, first_sli
     num_rows, num_cols = recon_shape[0], recon_shape[1]
     row_index = pixel_indices // num_cols
     col_index = pixel_indices % num_cols
+    # The Boolean arrays are converted to this type.  Otherwise, torch.compile uses float64, which
+    # MPS does not support.
+    dtype = delta.dtype
     # Neighbor weight order is [row+1, row-1, col+1, col-1, slice+1, slice-1].
-    edge_b = (b[0] * (row_index == num_rows - 1) + b[1] * (row_index == 0)
-              + b[2] * (col_index == num_cols - 1) + b[3] * (col_index == 0))
+    edge_b = (b[0] * (row_index == num_rows - 1).to(dtype) + b[1] * (row_index == 0).to(dtype)
+              + b[2] * (col_index == num_cols - 1).to(dtype)
+              + b[3] * (col_index == 0).to(dtype))
     # The weights of the missing slice neighbors are added in the first and last slices.
     num_slices = delta.shape[-1]
     slice_index = torch.arange(num_slices, device=delta.device)
-    slice_b = ((b[5] if first_slice_is_edge else 0.0) * (slice_index == 0)
-               + (b[4] if last_slice_is_edge else 0.0) * (slice_index == num_slices - 1))
-    weight = edge_b.to(delta.dtype)[:, None] + slice_b.to(delta.dtype)[None, :]
+    slice_b = ((b[5] if first_slice_is_edge else 0.0) * (slice_index == 0).to(dtype)
+               + (b[4] if last_slice_is_edge else 0.0)
+               * (slice_index == num_slices - 1).to(dtype))
+    weight = edge_b[:, None] + slice_b[None, :]
     total = _sum_last_two_axes(weight * delta * delta)
     zero = torch.zeros((), dtype=delta.dtype, device=delta.device)
     return get_2_b_tilde(zero, 1.0, qggmrf_params).to(total.dtype) * total
@@ -420,7 +425,8 @@ def qggmrf_pair_sum_in_chunks(flat_recon, pixel_indices, delta, pairs, num_pairs
     chunk_size = min(num_rows, max(1, int(max_chunk_bytes) // bytes_per_pair))
     row_numbers = torch.arange(chunk_size, device=flat_recon.device)
     for start in range(0, num_pairs, chunk_size):
-        chunk_pairs = pairs[start:start + chunk_size]
+        # Without this copy, torch.compile compiles again for a chunk that starts inside ``pairs``.
+        chunk_pairs = pairs[start:start + chunk_size].clone()
         if chunk_pairs.shape[0] < chunk_size:
             chunk_pairs = torch.cat((chunk_pairs, chunk_pairs[-1:].expand(
                 chunk_size - chunk_pairs.shape[0], 2)))

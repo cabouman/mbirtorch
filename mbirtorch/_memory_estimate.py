@@ -3,9 +3,11 @@
 The estimate is computed from the array sizes, before the reconstruction starts.  The code
 divides the reconstruction into steps, which it calls phases, and sums the bytes of each step.
 mbirtorch uses the estimate to choose how many GPUs to use.  If the reconstruction does not
-fit on the available GPUs, mbirtorch raises an error.  mbirtorch does not check memory when it
-uses one GPU, when the user sets the GPUs with ``configure_devices``, or when the devices are
-not CUDA devices.  In this module, a cylinder array has shape (pixels, slices).
+fit on the available GPUs, mbirtorch raises an error.  mbirtorch does not make this check when
+it uses one GPU, when the user sets the GPUs with ``configure_devices``, or when the devices are
+not CUDA devices.  On any number of GPUs, the VCD loop stores its sinograms in the order of the
+kernels only if the estimated memory fits (see ``KernelOrder`` in ``projectors.py``).  In this
+module, a cylinder array has shape (pixels, slices).
 """
 
 import math
@@ -17,6 +19,7 @@ import torch
 
 from . import _sharding, tomography_utils
 from ._utils import padded_kernel_width
+from .vcd_utils import neighbor_pair_rows
 
 _F32_BYTES = 4
 _INT64_BYTES = 8
@@ -38,6 +41,9 @@ PROX_CYLINDERS = 4
 # These are the numbers of cylinder arrays that direction_worker and apply_worker hold at once.
 DIRECTION_CYLINDERS = 7
 APPLY_CYLINDERS = 2
+# These are the numbers of temporary sinograms that lin_quad_worker holds at once in eager mode.
+LINE_SEARCH_SINOGRAMS_WEIGHTED = 2
+LINE_SEARCH_SINOGRAMS_UNWEIGHTED = 1
 # A forward projection on several GPUs holds this many copied batches of cylinder arrays at
 # once.  The copy of the next batch overlaps the projection of the current batch.
 CYLINDER_TRANSFER_COPIES = 3
@@ -57,18 +63,6 @@ DENOISE_HALO_COLUMNS = 4
 # values set the chunk size for all of them.
 L1_CHUNK_BYTES = 16 * 2 ** 20
 L1_MAX_CHUNKS = 1024
-
-
-def neighbor_pair_rows(num_subset_pixels, granularity):
-    """This function returns an upper estimate of the number of rows of one direction of the
-    pair list of a subset, from :func:`vcd_utils.gen_neighbor_pair_lists`.
-
-    A pixel has its neighbor in the same subset with probability about 1 / granularity.  The
-    list is padded to the longest list of the partition, so the estimate adds a margin.
-    """
-    granularity = max(1, int(granularity))
-    num_subset_pixels = int(num_subset_pixels)
-    return min(num_subset_pixels, math.ceil(1.25 * num_subset_pixels / granularity) + 64)
 
 
 def neighbor_pair_list_bytes(num_subset_pixels, granularity):
@@ -308,6 +302,10 @@ class MemoryEstimateInputs:
     torch_projector_directions: tuple = ()
     # True when the back projection function adds each view batch into the running sum.
     back_adds_into_output: bool = False
+    # The number of rows that the VCD loop stores in its sinograms.  None means sino_rows.
+    vcd_sino_rows: int = None
+    # The number of temporary sinograms that the exact line search of the subset update holds.
+    line_search_sinograms: int = 0
 
     @property
     def n_devices(self):
@@ -350,6 +348,11 @@ def estimate_peak_device_bytes(plan):
 
     def sino_dev(i):
         return plan.view_blocks[i] * num_rows_dev * num_channels * _F32_BYTES
+
+    def vcd_sino_dev(i):
+        """This function returns the bytes of one sinogram that the VCD loop holds."""
+        rows = num_rows_dev if plan.vcd_sino_rows is None else int(plan.vcd_sino_rows)
+        return plan.view_blocks[i] * rows * num_channels * _F32_BYTES
 
     def recon_dev(i):
         return rows_recon * cols_recon * plan.slice_blocks[i] * _F32_BYTES
@@ -537,7 +540,7 @@ def estimate_peak_device_bytes(plan):
         """
         if not is_view_owner(i):
             return 0
-        return sino_dev(i) if n == 1 else 2 * sino_dev(i)
+        return vcd_sino_dev(i) if n == 1 else 2 * vcd_sino_dev(i)
 
     def forward_transferred_cylinders(i, num_pixels):
         """This function returns the bytes of the copied batches of cylinder arrays that a
@@ -620,23 +623,16 @@ def estimate_peak_device_bytes(plan):
                    + padded * _F32_BYTES)
         return batch * per_row
 
-    # There is at most one weights array with the shape of the sinogram.  A supplied array is
-    # held from the direct reconstruction onward.  An unweighted run builds an array of ones
-    # in the Hessian step and holds no weights before that step.
-    weights_held = plan.weights_supplied or not plan.fm_hessian_supplied
-
-    def weights_term(i):
-        """This function returns the bytes of the weights from the Hessian step onward."""
-        return sino_dev(i) if weights_held else 0
-
+    # A reconstruction holds at most one weights array.  A supplied array is held from the
+    # direct reconstruction onward.  An unweighted run builds an array of ones in the Hessian
+    # step and releases it at the end of that step.
     def supplied_weights_term(i):
-        """This function returns the bytes of the weights in the steps before the Hessian
-        step builds its own array."""
-        return sino_dev(i) if plan.weights_supplied else 0
+        """This function returns the bytes of the weights that the caller supplies."""
+        return vcd_sino_dev(i) if plan.weights_supplied else 0
 
     persistent = {
-        'error sinogram': per_dev(sino_dev),
-        'weights': per_dev(weights_term),
+        'error sinogram': per_dev(vcd_sino_dev),
+        'weights': per_dev(supplied_weights_term),
         'flat recon': per_dev(recon_dev),
         'hessian diagonal': per_dev(recon_dev),
     }
@@ -920,7 +916,7 @@ def estimate_peak_device_bytes(plan):
         dot_terms = [
             ('sinogram', per_dev(sino_dev)),
             ('weights', per_dev(supplied_weights_term)),
-            ('forward projection', per_dev(sino_dev)),
+            ('forward projection', per_dev(vcd_sino_dev)),
             ('dot product blocks', per_dev(
                 lambda i: 2 * sino_reduction_block(i))),
             ('init recon', per_dev(recon_dev)),
@@ -930,13 +926,13 @@ def estimate_peak_device_bytes(plan):
             ('weights', per_dev(supplied_weights_term)),
             # The projection is scaled by -alpha in place, and the sinogram is added to it.
             # The estimate therefore counts one array for the pair.
-            ('error sinogram', per_dev(sino_dev)),
+            ('error sinogram', per_dev(vcd_sino_dev)),
             ('init recon', per_dev(recon_dev)),
         ]
         scale_terms = [
             ('sinogram', per_dev(sino_dev)),
             ('weights', per_dev(supplied_weights_term)),
-            ('error sinogram', per_dev(sino_dev)),
+            ('error sinogram', per_dev(vcd_sino_dev)),
             ('init recon (x2, scaling)', per_dev(lambda i: 2 * recon_dev(i))),
         ]
         phases.append(_phase('initial dot products', dot_terms, n,
@@ -954,8 +950,8 @@ def estimate_peak_device_bytes(plan):
         p_hess = (plan.num_pixels_full if plan.hessian_masked
                   else plan.num_pixels_grid)
         hessian_held_arrays = [
-            ('error sinogram', per_dev(sino_dev)),
-            ('hessian weights', per_dev(weights_term)),
+            ('error sinogram', per_dev(vcd_sino_dev)),
+            ('hessian weights', per_dev(vcd_sino_dev)),
             ('init recon', per_dev(recon_dev)),
         ]
         phases.extend(back_phases('hessian diagonal', hessian_held_arrays,
@@ -964,8 +960,8 @@ def estimate_peak_device_bytes(plan):
             # The scatter holds the cylinder arrays and the volume of zeros at once.  For
             # this reason, it is a separate step from the back projection loop.
             scatter_terms = [
-                ('error sinogram', per_dev(sino_dev)),
-                ('hessian weights', per_dev(weights_term)),
+                ('error sinogram', per_dev(vcd_sino_dev)),
+                ('hessian weights', per_dev(vcd_sino_dev)),
                 ('init recon', per_dev(recon_dev)),
                 ('hessian cylinders', per_dev(lambda i: cyl(i, p_hess))),
                 ('hessian scatter volume', per_dev(recon_dev)),
@@ -1022,7 +1018,7 @@ def estimate_peak_device_bytes(plan):
             # back_phases below builds the two steps of the back projection and their terms.
             'back projection': [
                 ('weighted error sinogram', per_dev(
-                    lambda i: sino_dev(i) if plan.weights_supplied else 0)),
+                    lambda i: vcd_sino_dev(i) if plan.weights_supplied else 0)),
             ],
             # The prior runs after the back projection.  The output of the back projection
             # becomes the forward model gradient.
@@ -1035,12 +1031,11 @@ def estimate_peak_device_bytes(plan):
             'delta forward projection': [
                 ('update direction', per_dev(
                     lambda i: (2 if plan.positivity else 1) * cyl(i, p_sub))),
-                ('delta sinogram', per_dev(sino_dev)),
+                ('delta sinogram', per_dev(vcd_sino_dev)),
                 # This is the second output block of a forward projection on several
-                # devices, as described in forward_fixed.  With positivity, the update
-                # projects a second delta while it holds the first.
+                # devices, as described in forward_fixed.
                 ('forward assembly', per_dev(
-                    lambda i: sino_dev(i) if n > 1 and is_view_owner(i) else 0)),
+                    lambda i: vcd_sino_dev(i) if n > 1 and is_view_owner(i) else 0)),
                 ('transferred cylinders', per_dev(
                     lambda i: forward_transferred_cylinders(i, p_sub))),
                 ('forward block', per_dev(lambda i: forward_block(i, p_sub))),
@@ -1049,9 +1044,16 @@ def estimate_peak_device_bytes(plan):
             'state application': [
                 ('direction and scaled direction',
                  per_dev(lambda i: APPLY_CYLINDERS * cyl(i, p_sub))),
-                ('delta sinogram', per_dev(sino_dev)),
+                ('delta sinogram', per_dev(vcd_sino_dev)),
             ],
         }
+        if plan.line_search_sinograms:
+            sub_phases['line search'] = [
+                ('update direction', per_dev(lambda i: cyl(i, p_sub))),
+                ('delta sinogram', per_dev(vcd_sino_dev)),
+                ('temporary sinograms', per_dev(
+                    lambda i: plan.line_search_sinograms * vcd_sino_dev(i))),
+            ]
         loop_base_terms = constant_terms + list(persistent.items())
         for name, terms in sub_phases.items():
             all_terms = terms + [('subset indices', index_bytes),
@@ -1094,9 +1096,23 @@ def qggmrf_cylinder_count(model):
     return QGGMRF_CYLINDERS_COMPILED
 
 
+def line_search_sinogram_count(model, weighted):
+    """This function returns the number of temporary sinograms that the exact line search of the
+    subset update holds.  ``weighted`` is True if the reconstruction has weights.
+
+    The compiled line search holds no temporary sinogram.
+    """
+    from . import projectors
+    compiled = model.compile_enabled and not any('_forward_lin_quad' in key
+                                                 for key in projectors._COMPILE_ERRORS)
+    if compiled:
+        return 0
+    return LINE_SEARCH_SINOGRAMS_WEIGHTED if weighted else LINE_SEARCH_SINOGRAMS_UNWEIGHTED
+
+
 def plan_from_model(model, devices, workload='recon', partition_sequence=None,
                     weights=None, init_recon=None, fm_hessian=None,
-                    prox_input=None, init_error_sinogram=None):
+                    prox_input=None, init_error_sinogram=None, kernel_order=None):
     """This function builds a :class:`MemoryEstimateInputs` for ``model`` on a given list of devices.
 
     The device list is an argument, so the caller can test device counts that differ from
@@ -1105,7 +1121,8 @@ def plan_from_model(model, devices, workload='recon', partition_sequence=None,
     reconstruction, which is the filter and one back projection.  ``'denoise'`` is one call
     of QGGMRFDenoiser.  ``'forward'`` and ``'back'`` are one call of ``forward_project`` and
     ``back_project``.  For a denoiser, the function checks that the sinogram shape equals
-    the image shape.
+    the image shape.  ``kernel_order`` is the order in which the VCD loop stores its sinograms,
+    or None for the shape (views, rows, channels).
     """
     sinogram_shape = tuple(int(s) for s in model.get_params('sinogram_shape'))
     recon_shape = tuple(int(s) for s in model.get_params('recon_shape'))
@@ -1179,6 +1196,11 @@ def plan_from_model(model, devices, workload='recon', partition_sequence=None,
                                else torch_projector_directions(model)),
         back_adds_into_output=(not denoising and bool(getattr(
             model._view_batch_bodies()[1], '_adds_into_output', False))),
+        vcd_sino_rows=None if kernel_order is None else kernel_order.stored_rows,
+        # If kernel_order is None, the estimate leaves out these temporary sinograms, because a
+        # stricter check would refuse some reconstructions that fit in memory.
+        line_search_sinograms=(0 if kernel_order is None else
+                               line_search_sinogram_count(model, weights is not None)),
     )
 
 
@@ -1272,7 +1294,11 @@ def bytes_already_on_devices(devices, arrays):
     totals = [0] * len(devices)
     index = {}
     for position, device in enumerate(devices):
-        index.setdefault(str(torch.device(device)), position)
+        device = torch.device(device)
+        if device.type == 'cuda' and device.index is None:
+            # This device is the current GPU.  An array on it reports a device with an index.
+            device = torch.device('cuda', torch.cuda.current_device())
+        index.setdefault(str(device), position)
     for array in arrays:
         for tensor in _iter_tensors(array):
             if tensor.device.type != 'cuda':
