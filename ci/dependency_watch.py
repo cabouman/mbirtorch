@@ -28,6 +28,16 @@ RUNNER_MANIFEST_URL = ("https://raw.githubusercontent.com/actions/"
                        "python-versions/main/versions-manifest.json")
 REMOTE_RAW = "https://raw.githubusercontent.com/cabouman/mbirtorch/prerelease/"
 VERSION_FILE = ".github/python-versions.json"
+# Deferrals: entries the maintainers have put off until a date.  See parse_deferrals.
+DEFERRAL_FILE = ".github/dependency-deferrals.json"
+DEFERRAL_SOURCE_REMOTE = REMOTE_RAW + DEFERRAL_FILE
+# PyPI's JSON description of a package's newest release, used to check that every
+# required dependency publishes wheels for a Python version before that version is proposed.
+PYPI_JSON_URL = "https://pypi.org/pypi/{}/json"
+PYPI_TIMEOUT_S = 20
+# The branch the cluster nightly's canary measures each torch release on (DEP_CANARY_BRANCH in
+# the metrics repo).  A rejection measured on an older commit of this branch is not proposed.
+CANARY_BRANCH_URL = "https://api.github.com/repos/cabouman/mbirtorch/branches/main"
 PYPROJECT = "pyproject.toml"
 # The torch version ledger the cluster nightly's dependency canary writes (plans repo:
 # plans/mbirtorch_metrics/torch_version_policy_plan.md).  Lines "<version> <state> <date>
@@ -194,14 +204,16 @@ def _torch_line(floor, exclusions):
 
 def divergence(torch_release, torch_list, matrix, python_floor, torch_floor,
                runner_minors=None, ledger=None, exclusions=(),
-               floor_window=FLOOR_WINDOW):
+               floor_window=FLOOR_WINDOW, canary_tip=None):
     """The divergence, as a dict.  Versions below the Python floor, and
     versions absent from ``runner_minors`` (the versions GitHub's runners
     install), are reported informationally and never proposed.  The torch
     part comes from ``ledger`` (parse_ledger): a floor advance by the window
     rule, and an exclusion for each rejected version at or above the floor
     that ``exclusions`` (pyproject's own) does not already carry.  With no
-    ledger the torch part is unknown and nothing torch-related is proposed."""
+    ledger the torch part is unknown and nothing torch-related is proposed.
+    When ``canary_tip`` is given, a rejection measured on another commit of
+    the canary branch is listed in "stale_rejections" and is not proposed."""
     below_floor = [v for v in torch_list if _minor(v) < _minor(python_floor)]
     eligible = [v for v in torch_list if _minor(v) >= _minor(python_floor)]
     additions = [v for v in eligible if v not in matrix]
@@ -212,6 +224,7 @@ def divergence(torch_release, torch_list, matrix, python_floor, torch_floor,
     removals = [v for v in matrix if v not in torch_list]
     ledger_known = ledger is not None
     torch_advance, torch_exclusions, torch_rejected, newest_validated = None, [], {}, None
+    stale_rejections = {}
     if ledger_known:
         torch_advance = _floor_from_ledger(ledger, torch_floor, floor_window)
         validated = [v for v, e in ledger.items() if e["state"] == "validated"]
@@ -222,6 +235,11 @@ def divergence(torch_release, torch_list, matrix, python_floor, torch_floor,
              if e["state"] == "rejected" and _minor(v) >= _minor(torch_floor)
              and v not in exclusions),
             key=_vtuple)
+        if canary_tip is not None:
+            stale_rejections = {v: rejection_commit(ledger[v]["evidence"])
+                                for v in torch_exclusions
+                                if not _measured_on(ledger[v]["evidence"], canary_tip)}
+            torch_exclusions = [v for v in torch_exclusions if v not in stale_rejections]
         torch_rejected = {v: ledger[v] for v in torch_exclusions}
     return {
         "torch_release": torch_release,
@@ -238,8 +256,142 @@ def divergence(torch_release, torch_list, matrix, python_floor, torch_floor,
         "torch_rejected": torch_rejected,
         "ledger_known": ledger_known,
         "newest_validated": newest_validated,
+        "stale_rejections": stale_rejections,
+        "waiting": {},
+        "deferred": [],
         "any": bool(additions or removals or torch_advance or torch_exclusions),
     }
+
+
+def _recount(d):
+    """Return ``d`` with its "any" flag set again from its proposal lists."""
+    d["any"] = bool(d["additions"] or d["removals"] or d["torch_advance"]
+                    or d["torch_exclusions"])
+    return d
+
+
+def rejection_commit(evidence):
+    """Return the short commit identifier in a ledger evidence field, or None.
+
+    The canary writes the name of its record file as the evidence, for example
+    regression_gpu_20261019T163633Z_d9e89332_g0006.yaml, and the eight hex
+    characters before "_g" name the commit it measured."""
+    m = re.search(r"_([0-9a-f]{8})_g\d+\.yaml", evidence)
+    return m.group(1) if m else None
+
+
+def _measured_on(evidence, canary_tip):
+    """True when a rejection was measured on ``canary_tip``, or names no commit."""
+    commit = rejection_commit(evidence)
+    return commit is None or canary_tip.startswith(commit)
+
+
+def parse_dependency_names(pyproject_text):
+    """Return the names of the required dependencies in pyproject.toml, except torch."""
+    m = re.search(r"^dependencies\s*=\s*\[(.*?)^\]", pyproject_text, re.S | re.M)
+    if m is None:
+        raise ValueError("could not find the dependencies list in pyproject.toml")
+    names = []
+    for line in m.group(1).splitlines():
+        line = line.split("#", 1)[0]
+        q = re.search(r'"\s*([A-Za-z0-9][A-Za-z0-9._-]*)', line)
+        if q and q.group(1).lower() != "torch":
+            names.append(q.group(1))
+    return names
+
+
+def wheel_supports(filenames, python):
+    """True when one of a release's files installs on ``python`` (like "3.15")
+    on Linux x86_64 without a build.  A release with no wheels at all counts
+    as pure Python and is True."""
+    wheels = [f for f in filenames if f.endswith(".whl")]
+    if not wheels:
+        return True
+    minor = _minor(python)[1]
+    for f in wheels:
+        parts = f[:-4].split("-")
+        if len(parts) < 5:
+            continue
+        pytags, abi, platform = parts[-3], parts[-2], parts[-1]
+        if platform != "any" and not ("linux" in platform and "x86_64" in platform):
+            continue
+        for tag in pytags.split("."):
+            if tag == "py3":
+                return True
+            tm = re.match(r"^cp3(\d+)$", tag)
+            if tm is None:
+                continue
+            if abi == "abi3" and int(tm.group(1)) <= minor:
+                return True
+            if int(tm.group(1)) == minor and abi == f"cp3{minor}":
+                return True
+    return False
+
+
+def fetch_dependency_files(names):
+    """Return {name: file names of its newest release on PyPI}.  Raises OSError
+    or ValueError when a read fails, so a failed read never reads as support."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    def one(name):
+        url = PYPI_JSON_URL.format(name)
+        with urllib.request.urlopen(url, timeout=PYPI_TIMEOUT_S) as r:
+            data = json.loads(r.read().decode("utf-8", errors="replace"))
+        return name, [u["filename"] for u in data["urls"]]
+
+    with ThreadPoolExecutor(max_workers=max(1, len(names))) as pool:
+        return dict(pool.map(one, names))
+
+
+def hold_waiting(d, dependency_files):
+    """Return ``d`` with each Python addition that a dependency has no wheel
+    for moved from "additions" to "waiting" ({python: [dependency names]})."""
+    for py in list(d["additions"]):
+        lacking = [n for n, files in dependency_files.items()
+                   if not wheel_supports(files, py)]
+        if lacking:
+            d["waiting"][py] = lacking
+            d["additions"].remove(py)
+    return _recount(d)
+
+
+# The kinds of deferral entries, and the proposal list in a divergence that each one filters.
+_DEFERRAL_KINDS = {"python_addition": "additions", "python_removal": "removals",
+                   "torch_floor": "torch_advance", "torch_exclusion": "torch_exclusions"}
+
+
+def parse_deferrals(text, today):
+    """Return (active, expired) from the deferral file.
+
+    The file is JSON with a list "deferrals".  Each entry has "kind" (one of
+    python_addition, python_removal, torch_floor, torch_exclusion), "version",
+    "until" (a date, YYYY-MM-DD) and "reason".  An entry is active through its
+    "until" date, and after that date the watch proposes the item again.
+    ``today`` is a datetime.date.  Raises ValueError on a malformed entry."""
+    import datetime
+    active, expired = [], []
+    for e in json.loads(text).get("deferrals", []):
+        if (e.get("kind") not in _DEFERRAL_KINDS or not e.get("reason")
+                or not re.match(r"^\d+(\.\d+)+$", str(e.get("version", "")))):
+            raise ValueError(f"malformed deferral entry: {e!r}")
+        until = datetime.date.fromisoformat(e["until"])
+        (active if today <= until else expired).append(e)
+    return active, expired
+
+
+def apply_deferrals(d, active):
+    """Return ``d`` with every item named by an active deferral removed from
+    its proposal list and recorded in "deferred"."""
+    for e in active:
+        key = _DEFERRAL_KINDS[e["kind"]]
+        if key == "torch_advance":
+            if d["torch_advance"] == e["version"]:
+                d["torch_advance"] = None
+                d["deferred"].append(e)
+        elif e["version"] in d[key]:
+            d[key] = [v for v in d[key] if v != e["version"]]
+            d["deferred"].append(e)
+    return _recount(d)
 
 
 def branch_name(d):
@@ -384,12 +536,12 @@ def main(argv=None):
     # The report states three facts separately: the files read, the matrix
     # found, and the verdict -- so a missing file never reads as "no
     # divergence".
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     if args.remote:
         vf_source = REMOTE_RAW + VERSION_FILE
         pp_source = REMOTE_RAW + PYPROJECT
         read = fetch
     else:
-        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         vf_source = os.path.join(root, VERSION_FILE)
         pp_source = os.path.join(root, PYPROJECT)
         read = lambda p: open(p).read()
@@ -433,8 +585,73 @@ def main(argv=None):
         print(f"dependency-watch: LEDGER NOT READ ({ledger_source}): {e}")
         print("dependency-watch: the torch floor and exclusions are UNCHECKED "
               "tonight (this is not 'no divergence')")
+    # A rejection counts only when the canary measured it on the canary branch's current code.
+    # Without the branch tip every rejection is held, so a failed read never proposes one.
+    canary_tip = None
+    if ledger is not None:
+        try:
+            canary_tip = json.loads(fetch(CANARY_BRANCH_URL))["commit"]["sha"]
+            print(f"dependency-watch: canary branch tip {canary_tip[:8]}")
+        except (OSError, urllib.error.URLError, ValueError, KeyError) as e:
+            canary_tip = "unknown"
+            print(f"dependency-watch: CANARY BRANCH NOT READ ({CANARY_BRANCH_URL}): {e}; "
+                  "no torch exclusion is proposed tonight")
     d = divergence(torch_release, torch_list, matrix, python_floor, torch_floor,
-                   runner_minors=runner_minors, ledger=ledger, exclusions=exclusions)
+                   runner_minors=runner_minors, ledger=ledger, exclusions=exclusions,
+                   canary_tip=canary_tip)
+    for v, commit in d["stale_rejections"].items():
+        print(f"dependency-watch: held: torch {v} was rejected on {commit}, not on the "
+              "canary branch's current code; it is proposed only if the canary rejects "
+              "it again")
+
+    # A Python version is proposed only when every required dependency installs on it.
+    if d["additions"]:
+        try:
+            dependency_files = fetch_dependency_files(parse_dependency_names(read(pp_source)))
+        except (OSError, urllib.error.URLError, ValueError, KeyError) as e:
+            print(f"dependency-watch: DEPENDENCY WHEELS NOT READ ({PYPI_JSON_URL}): {e}")
+            print("dependency-watch: verdict UNKNOWN (the dependencies' wheels for "
+                  f"{d['additions']} were not checked; this is not 'no divergence')")
+            return 1
+        d = hold_waiting(d, dependency_files)
+        for py, lacking in d["waiting"].items():
+            print(f"dependency-watch: held: Python {py} waits for wheels from "
+                  f"{', '.join(lacking)}")
+
+    # Deferrals the maintainers wrote.  A missing file means none; a malformed one fails closed.
+    import datetime
+    try:
+        deferral_text = read(DEFERRAL_SOURCE_REMOTE if args.remote
+                             else os.path.join(root, DEFERRAL_FILE))
+    except urllib.error.HTTPError as e:
+        if e.code != 404:
+            print(f"dependency-watch: DEFERRAL FILE NOT READ: {e}")
+            print("dependency-watch: verdict UNKNOWN (the deferrals were not read; "
+                  "this is not 'no divergence')")
+            return 1
+        deferral_text = None
+    except FileNotFoundError:
+        deferral_text = None
+    except (OSError, urllib.error.URLError) as e:
+        print(f"dependency-watch: DEFERRAL FILE NOT READ: {e}")
+        print("dependency-watch: verdict UNKNOWN (the deferrals were not read; "
+              "this is not 'no divergence')")
+        return 1
+    if deferral_text is not None:
+        try:
+            active, expired = parse_deferrals(deferral_text, datetime.date.today())
+        except ValueError as e:
+            print(f"dependency-watch: DEFERRAL FILE MALFORMED ({DEFERRAL_FILE}): {e}")
+            print("dependency-watch: verdict UNKNOWN (the deferrals could not be "
+                  "read; this is not 'no divergence')")
+            return 1
+        d = apply_deferrals(d, active)
+        for e in d["deferred"]:
+            print(f"dependency-watch: held: {e['kind']} {e['version']} is deferred "
+                  f"until {e['until']}: {e['reason']}")
+        for e in expired:
+            print(f"dependency-watch: deferral of {e['kind']} {e['version']} ended "
+                  f"on {e['until']}; it is proposed again if still due")
 
     if args.json:
         print(json.dumps(d, indent=2))
@@ -461,7 +678,8 @@ def main(argv=None):
               "the Python matrix matches, the torch floor and exclusions were "
               "not checked)")
     else:
-        print("dependency-watch: verdict none (matrix and floors match torch)")
+        print("dependency-watch: verdict none (nothing to propose; any held "
+              "items are listed above)")
 
     status = None
     new_release = False

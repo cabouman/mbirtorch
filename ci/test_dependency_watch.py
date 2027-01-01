@@ -226,3 +226,66 @@ def test_two_night_confirmation(tmp_path):
     assert consecutive_night_status(state, "nightly/y") == "first sighting"
     assert consecutive_night_status(state, None) == "quiet"
     assert consecutive_night_status(state, "nightly/y") == "first sighting"
+
+
+def test_wheel_supports_reads_the_wheel_tags():
+    from dependency_watch import wheel_supports
+    linux = "manylinux_2_28_x86_64"
+    assert wheel_supports([f"h5py-3.16.0-cp315-cp315-{linux}.whl"], "3.15")
+    assert not wheel_supports([f"h5py-3.16.0-cp314-cp314-{linux}.whl"], "3.15")
+    assert not wheel_supports([f"h5py-3.16.0-cp315-cp315t-{linux}.whl"], "3.15")
+    assert not wheel_supports(["h5py-3.16.0-cp315-cp315-manylinux_2_28_aarch64.whl"], "3.15")
+    assert wheel_supports([f"opencv_python-4.12-cp37-abi3-{linux}.whl"], "3.15")
+    assert wheel_supports(["tqdm-4.67-py3-none-any.whl"], "3.15")
+    assert wheel_supports(["olefile-0.47-py2.py3-none-any.whl"], "3.15")
+    assert wheel_supports(["purepkg-1.0.tar.gz"], "3.15")      # no wheels: pure Python
+
+
+def test_parse_dependency_names_skips_torch_and_comments():
+    from dependency_watch import parse_dependency_names
+    text = PYPROJECT_TOML.replace('    "numpy",', '    # a comment naming "scipy"\n    "numpy",\n    "h5py>=3",')
+    assert parse_dependency_names(text) == ["numpy", "h5py"]
+
+
+def test_a_python_version_waits_for_its_dependencies():
+    from dependency_watch import hold_waiting
+    d = divergence("2.16.0", ["3.11", "3.12", "3.15"], ["3.11", "3.12"], "3.11", "2.13")
+    files = {"numpy": ["numpy-2.4-cp315-cp315-manylinux_2_28_x86_64.whl"],
+             "h5py": ["h5py-3.16.0-cp314-cp314-manylinux_2_28_x86_64.whl"]}
+    d = hold_waiting(d, files)
+    assert d["additions"] == [] and d["waiting"] == {"3.15": ["h5py"]}
+    assert not d["any"] and branch_name(d) is None
+
+
+def test_a_rejection_on_an_older_canary_commit_is_held():
+    led = parse_ledger("2.13.0 validated 2026-09-03 x\n"
+                       "2.16.0 rejected 2026-12-17 regression_gpu_20261019T163633Z_d9e89332_g0006.yaml\n")
+    args = ("2.16.0", ["3.11", "3.12"], ["3.11", "3.12"], "3.11", "2.13")
+    d = divergence(*args, ledger=led, canary_tip="d9e89332aaaa")
+    assert d["torch_exclusions"] == ["2.16.0"]
+    d = divergence(*args, ledger=led, canary_tip="ae82c8f5bbbb")
+    assert d["torch_exclusions"] == [] and d["stale_rejections"] == {"2.16.0": "d9e89332"}
+    assert not d["any"]
+    d = divergence(*args, ledger=led, canary_tip="unknown")      # tip not read: held
+    assert d["torch_exclusions"] == []
+
+
+def test_deferrals_hold_items_until_their_date():
+    import datetime
+    import json
+    import pytest
+    from dependency_watch import parse_deferrals, apply_deferrals
+    text = json.dumps({"deferrals": [
+        {"kind": "torch_exclusion", "version": "2.16.1", "until": "2027-04-01", "reason": "r"},
+        {"kind": "python_addition", "version": "3.13", "until": "2027-01-01", "reason": "r"}]})
+    active, expired = parse_deferrals(text, datetime.date(2027, 2, 1))
+    assert [e["version"] for e in active] == ["2.16.1"]
+    assert [e["version"] for e in expired] == ["3.13"]
+    d = divergence("2.18.0", ["3.11", "3.12", "3.13"], ["3.11", "3.12"], "3.11", "2.13",
+                   ledger=LEDGER)
+    d = apply_deferrals(d, active)
+    assert d["torch_exclusions"] == [] and d["additions"] == ["3.13"]
+    assert branch_name(d) == "nightly/python-matrix-add-3.13"
+    with pytest.raises(ValueError):
+        parse_deferrals('{"deferrals": [{"kind": "other", "version": "1.0", '
+                        '"until": "2027-01-01", "reason": "r"}]}', datetime.date(2027, 1, 1))
