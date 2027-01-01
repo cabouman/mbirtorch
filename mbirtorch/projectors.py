@@ -15,6 +15,7 @@ import threading
 import torch
 
 from . import _sharding
+from ._cache_folder import prepare_cache_folders
 from ._utils import padded_kernel_width
 
 _F32 = torch.float32
@@ -95,6 +96,7 @@ def maybe_compile(fn, enabled, instance_key=None):
     if cache_key in _COMPILE_CACHE:
         return _COMPILE_CACHE[cache_key]
     _raise_recompile_budget()
+    prepare_cache_folders()
     compiled = torch.compile(fn)
     state = {"impl": compiled}
     seen_keys = set()

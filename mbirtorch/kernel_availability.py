@@ -14,6 +14,8 @@ import threading
 
 import torch
 
+from ._cache_folder import prepare_cache_folders
+
 # Setting this environment variable to 1 makes mbirtorch use the torch code for every kernel.
 DISABLE_ENV_VAR = 'MBIRTORCH_DISABLE_TRITON'
 
@@ -81,6 +83,8 @@ def _probe_triton():
             else:
                 import triton
                 import triton.language as tl
+
+                prepare_cache_folders()
 
                 @triton.jit
                 def probe_kernel(x_ptr, y_ptr, out_ptr, BLOCK: tl.constexpr):
